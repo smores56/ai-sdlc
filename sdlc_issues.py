@@ -106,6 +106,15 @@ ANCHOR_RES = (
     re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b"),
     re.compile(r"\b[A-Za-z][\w.-]*:[A-Za-z0-9][\w.-]*"),
 )
+# A legacy feature states its contract as prose before the checklist existed.
+# The mirror rule copies those clauses verbatim; it never rewrites intent.
+LEGACY_ACCEPTANCE_RE = re.compile(
+    r"(?ims)^[ \t]*Acceptance:[ \t]*(?P<text>.*?)(?=\n[ \t]*\n|\Z)"
+)
+LEGACY_VERIFY_RE = re.compile(
+    r"(?ims)^[ \t]*(?:Tests?|Verify):[ \t]*(?P<text>.*?)(?=\n[ \t]*\n|\Z)"
+)
+PLAN_HEADER_RE = re.compile(r"(?m)^## Plan[ \t]*$")
 
 FEATURE_FIELDS = "number,title,body,state,labels,comments,subIssues,url"
 TASK_FIELDS = "number,title,state,labels,blockedBy"
@@ -167,6 +176,7 @@ Approval = namedtuple(
 )
 Acceptance = namedtuple("Acceptance", "checked text")
 AcceptanceProblem = namedtuple("AcceptanceProblem", "code level detail refusal")
+Mirror = namedtuple("Mirror", "source items problems section")
 Finding = namedtuple("Finding", "code level message path")
 ReviewNote = namedtuple("ReviewNote", "file start end text")
 Ranking = namedtuple(
@@ -632,6 +642,133 @@ def acceptance_problems(body):
                 )
             )
     return problems + compound
+
+
+def _paragraph_text(match):
+    """A legacy paragraph with line wraps collapsed and wording intact."""
+    return " ".join(
+        part.strip() for part in match.group("text").splitlines() if part.strip()
+    )
+
+
+def _split_clauses(text):
+    """Split a legacy paragraph on `;`; every clause is copied, none dropped."""
+    return [clause.strip() for clause in text.split(";")]
+
+
+def legacy_criteria_source(body):
+    """(description, clauses) of the first legacy acceptance source.
+
+    Priority: an existing criteria section, an `Acceptance:` paragraph, then an
+    explicit `Tests:`/`Verify:` sentence. `(None, None)` means the body names no
+    source; the clause text is never paraphrased.
+    """
+    items = acceptance_items(body)
+    if items is not None:
+        return "`## Acceptance criteria` section", [item.text for item in items]
+    if not body:
+        return None, None
+    match = LEGACY_ACCEPTANCE_RE.search(body)
+    if match:
+        return "`Acceptance:` paragraph", _split_clauses(_paragraph_text(match))
+    match = LEGACY_VERIFY_RE.search(body)
+    if match:
+        return "`Tests:`/`Verify:` sentence", _split_clauses(_paragraph_text(match))
+    return None, None
+
+
+def _verification_token(body, source):
+    """The token the body already names in a Tests:/Verify: sentence, else None."""
+    if source == "`Tests:`/`Verify:` sentence":
+        return None
+    match = LEGACY_VERIFY_RE.search(body or "")
+    return _paragraph_text(match) if match else None
+
+
+def mirror_criteria(body):
+    """Derive the `## Acceptance criteria` section a legacy body already states.
+
+    The rule T3 applies: copy each clause verbatim, split on `;`, never check a
+    box, and carry an existing Tests:/Verify: token into a `— Verify:` clause.
+    A structural, placeholder, vague, or unobservable clause refuses: `section`
+    is None and `problems` holds the `acceptance-*` codes. This derives the text
+    only; `replace_criteria` splices it without touching the design or plan.
+    """
+    source, clauses = legacy_criteria_source(body)
+    if source is None:
+        problem = AcceptanceProblem(
+            "acceptance-missing",
+            "error",
+            "no legacy acceptance source",
+            "has no legacy acceptance source",
+        )
+        return Mirror(None, [], [problem], None)
+    if not clauses:
+        problem = AcceptanceProblem(
+            "acceptance-empty",
+            "error",
+            "'## Acceptance criteria' has no checklist items",
+            "has no acceptance criteria items",
+        )
+        return Mirror(source, [], [problem], None)
+    verify = _verification_token(body, source)
+    items = []
+    problems = []
+    for index, clause in enumerate(clauses, start=1):
+        text = clause
+        if verify and text and not VERIFY_RE.search(text):
+            text = "%s — Verify: %s" % (text, verify)
+        items.append(text)
+        problem = criterion_problem(text)
+        if problem:
+            code, detail = problem
+            problems.append(
+                AcceptanceProblem(
+                    "acceptance-%s" % code,
+                    "error",
+                    "criterion %d %s" % (index, detail),
+                    "criterion %d %s" % (index, detail),
+                )
+            )
+    section = None
+    if not problems:
+        section = "## Acceptance criteria\n\n" + "".join(
+            "- [ ] %s\n" % text for text in items
+        )
+    return Mirror(source, items, problems, section)
+
+
+def replace_criteria(body, section):
+    """Return `body` with `section` replacing the criteria block or following Plan.
+
+    Only the criteria section changes: everything before its header, including
+    `## Design` and `## Plan`, is preserved byte for byte.
+    """
+    body = body or ""
+    block = section.rstrip("\n") + "\n"
+    match = ACCEPTANCE_HEADER_RE.search(body)
+    if match:
+        before = body[: match.start()]
+        after = body[match.end():]
+        if after and not after.startswith("\n"):
+            block += "\n"
+        return before + block + after
+    start = len(body)
+    plan = PLAN_HEADER_RE.search(body)
+    if plan:
+        following = re.search(r"(?m)^## ", body[plan.end():])
+        if following:
+            start = plan.end() + following.start()
+    before = body[:start]
+    after = body[start:]
+    if not before or before.endswith("\n\n"):
+        prefix = ""
+    elif before.endswith("\n"):
+        prefix = "\n"
+    else:
+        prefix = "\n\n"
+    suffix = "" if not after or after.startswith("\n") else "\n"
+    return before + prefix + block + suffix + after
 
 
 def acceptance_findings(issue):

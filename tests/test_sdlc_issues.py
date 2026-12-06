@@ -1060,6 +1060,136 @@ class AcceptanceTest(unittest.TestCase):
         )
 
 
+class MirrorTest(unittest.TestCase):
+    """The legacy body -> criteria mirror rule T3 applies (design section 2)."""
+
+    def test_existing_section_is_the_first_source(self):
+        body = DESIGN + "## Acceptance criteria\n\n- [x] `sdlc check` exits 0.\n"
+        mirror = sdlc_issues.mirror_criteria(body)
+        self.assertEqual(mirror.source, "`## Acceptance criteria` section")
+        self.assertEqual(mirror.items, ["`sdlc check` exits 0."])
+        self.assertEqual(mirror.problems, [])
+        self.assertEqual(
+            mirror.section, "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n"
+        )
+
+    def test_acceptance_paragraph_is_copied_and_split_on_semicolons(self):
+        body = DESIGN + "Acceptance: `sdlc check` exits 0; `sdlc show` prints the body.\n"
+        mirror = sdlc_issues.mirror_criteria(body)
+        self.assertEqual(mirror.source, "`Acceptance:` paragraph")
+        self.assertEqual(
+            mirror.items, ["`sdlc check` exits 0", "`sdlc show` prints the body."]
+        )
+        self.assertEqual(mirror.problems, [])
+        self.assertEqual(
+            mirror.section,
+            "## Acceptance criteria\n\n"
+            "- [ ] `sdlc check` exits 0\n"
+            "- [ ] `sdlc show` prints the body.\n",
+        )
+
+    def test_wrapped_acceptance_paragraph_keeps_the_wording(self):
+        body = DESIGN + "Acceptance: `sdlc check` exits 0;\n`sdlc show` prints the body.\n"
+        mirror = sdlc_issues.mirror_criteria(body)
+        self.assertEqual(
+            mirror.items, ["`sdlc check` exits 0", "`sdlc show` prints the body."]
+        )
+
+    def test_tests_sentence_is_the_last_source(self):
+        body = DESIGN + "Tests: tests/reload.bats\n"
+        mirror = sdlc_issues.mirror_criteria(body)
+        self.assertEqual(mirror.source, "`Tests:`/`Verify:` sentence")
+        self.assertEqual(mirror.items, ["tests/reload.bats"])
+        self.assertEqual(mirror.problems, [])
+
+    def test_verify_token_is_carried_only_when_the_body_names_it(self):
+        body = DESIGN + "Acceptance: The reload is safe.\n\nTests: tests/reload.bats\n"
+        mirror = sdlc_issues.mirror_criteria(body)
+        self.assertEqual(
+            mirror.items, ["The reload is safe. — Verify: tests/reload.bats"]
+        )
+        self.assertEqual(mirror.problems, [])
+        bare = sdlc_issues.mirror_criteria(DESIGN + "Acceptance: The reload is safe.\n")
+        self.assertEqual(
+            [problem.code for problem in bare.problems], ["acceptance-unobservable"]
+        )
+
+    def test_unobservable_clause_refuses_the_mirror(self):
+        mirror = sdlc_issues.mirror_criteria(
+            DESIGN + "Acceptance: The system is reliable.\n"
+        )
+        self.assertIsNone(mirror.section)
+        self.assertEqual(
+            [problem.code for problem in mirror.problems], ["acceptance-unobservable"]
+        )
+        self.assertEqual(
+            mirror.problems[0].detail,
+            "criterion 1 is not observable (no command, path, symbol, URL, issue, "
+            "number, or literal): 'The system is reliable.'",
+        )
+
+    def test_vague_clause_refuses_the_mirror(self):
+        mirror = sdlc_issues.mirror_criteria(
+            DESIGN + "Acceptance: Make the UI better.\n"
+        )
+        self.assertIsNone(mirror.section)
+        self.assertEqual(
+            [problem.code for problem in mirror.problems], ["acceptance-vague"]
+        )
+        self.assertIn("criterion 1 contains vague word 'better'", mirror.problems[0].detail)
+
+    def test_placeholder_clause_refuses_the_mirror(self):
+        mirror = sdlc_issues.mirror_criteria(DESIGN + "Acceptance: TBD\n")
+        self.assertIsNone(mirror.section)
+        self.assertEqual(
+            [problem.code for problem in mirror.problems], ["acceptance-placeholder"]
+        )
+
+    def test_an_empty_clause_refuses_the_mirror(self):
+        mirror = sdlc_issues.mirror_criteria(
+            DESIGN + "Acceptance: `sdlc check` exits 0;;`sdlc show` exits 0.\n"
+        )
+        self.assertIsNone(mirror.section)
+        self.assertEqual(mirror.problems[0].detail, "criterion 2 is empty")
+
+    def test_no_legacy_source_refuses(self):
+        mirror = sdlc_issues.mirror_criteria(DESIGN)
+        self.assertIsNone(mirror.section)
+        self.assertEqual(
+            [problem.code for problem in mirror.problems], ["acceptance-missing"]
+        )
+
+    def test_replace_keeps_the_bytes_before_the_header(self):
+        old = DESIGN + "## Acceptance criteria\n\n- [ ] old.\n\n## Notes\n\nkeep\n"
+        section = "## Acceptance criteria\n\n- [ ] new.\n"
+        out = sdlc_issues.replace_criteria(old, section)
+        before = old[: old.index("## Acceptance criteria")]
+        self.assertTrue(out.startswith(before))
+        self.assertIn("- [ ] new.", out)
+        self.assertNotIn("old.", out)
+        self.assertIn("## Notes\n\nkeep", out)
+
+    def test_replace_appends_after_plan(self):
+        section = "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n"
+        out = sdlc_issues.replace_criteria(DESIGN, section)
+        self.assertTrue(out.startswith(DESIGN))
+        self.assertTrue(out.endswith(section))
+
+    def test_replace_inserts_before_a_later_section(self):
+        body = DESIGN + "\n## Notes\n\nkeep\n"
+        section = "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n"
+        out = sdlc_issues.replace_criteria(body, section)
+        self.assertLess(out.index("## Acceptance criteria"), out.index("## Notes"))
+        self.assertIn("## Notes\n\nkeep", out)
+
+    def test_mirror_never_checks_a_box(self):
+        body = DESIGN + "## Acceptance criteria\n\n- [x] `sdlc check` exits 0.\n"
+        mirror = sdlc_issues.mirror_criteria(body)
+        self.assertEqual(
+            mirror.section, "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n"
+        )
+
+
 class CheckFeaturesTest(GhTest):
     def check(self):
         return self.run_cli("check", "--features")

@@ -1,0 +1,24 @@
+name: acceptance
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  criteria:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Check open feature acceptance criteria
+        env:
+          SDLC_LEGACY: "1"
+          SDLC_REPO: smores56/sdlc
+          GH_TOKEN: ${{ github.token }}
+        run: python3 sdlc_issues.py check --features
