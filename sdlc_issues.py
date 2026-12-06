@@ -23,6 +23,12 @@ from contextlib import redirect_stderr, redirect_stdout
 DEFAULT_REGISTRY_DIR = "registry"
 PAGE_SIZE = 100
 HASH_RE = re.compile(r"(?m)^[ \t]*Approved design sha256:([0-9a-f]{64})[ \t]*$")
+# The approval comment is exactly these one or two lines: review text may quote
+# an approval, so a substring match must not re-point the approved hashes.
+APPROVAL_RE = re.compile(
+    r"^[ \t]*Approved design sha256:([0-9a-f]{64})[ \t]*"
+    r"(?:\n[ \t]*Approved criteria sha256:([0-9a-f]{64})[ \t]*)?$"
+)
 TERMINAL = ("done", "canceled")
 
 # A ranking block is fenced YAML named `ranking`; comments backfill it when a
@@ -53,7 +59,7 @@ EFFORT_WEIGHT = {"S": 1.0, "M": 1.8, "L": 3.0}
 # Acceptance criteria are a machine-readable checklist: goal mode reads the
 # section, so a section with prose or unchecked boxes must not look valid.
 ACCEPTANCE_HEADER_RE = re.compile(
-    r"(?ims)^##[ \t]+Acceptance criteria[ \t]*\n(.*?)(?=^## |\Z)"
+    r"(?ims)^##[ \t]+Acceptance[ \t]+criteria[ \t]*\n(.*?)(?=^## |\Z)"
 )
 CHECKLIST_RE = re.compile(
     r"^[ \t]*[-*][ \t]+\[(?P<mark>[ xX])\][ \t]+(?P<text>\S.*?)[ \t]*$"
@@ -67,6 +73,38 @@ VAGUE_RE = re.compile(
     r"\b(?:better|robust|improv(?:e|ed|es|ing|ement)|reasonable|as needed|"
     r"appropriate|proper|properly)\b",
     re.IGNORECASE,
+)
+# Vague words inside code, URLs, or paths are not prose: mask those before the
+# scan so `/etc/improve` and `clean_env()` never trip the vocabulary.
+FENCED_CODE_RE = re.compile(
+    r"(?ms)^[ \t]*(?:`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?:`{3,}|~{3,})[ \t]*$"
+)
+INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)*?\1", re.DOTALL)
+URL_RE = re.compile(r"\b(?:https?://|www\.)\S+", re.IGNORECASE)
+PATH_RE = re.compile(r"(?<!\S)(?:[A-Za-z0-9_.~+-]*/)+[A-Za-z0-9_.~+-]+(?!\S)")
+# An explicit observation clause: everything after it is what the reader runs.
+VERIFY_RE = re.compile(r"\s*(?:—|–|--?)\s*Verify:\s*(.*)\Z", re.IGNORECASE | re.DOTALL)
+SOURCE_EXT_RE = re.compile(
+    r"\b[\w.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|lua|sh|bash|bats|c|h|cc|"
+    r"cpp|cxx|hpp|java|rb|php|cs|kt|kts|swift|nix|pl|pm|ex|exs|hs|scala|"
+    r"clj|dart|r)\b",
+    re.IGNORECASE,
+)
+# Any one of these is a way for a reader to observe the claim. The list is the
+# design's anchor set and deliberately stops there; a bare assertion is not one.
+ANCHOR_RES = (
+    INLINE_CODE_RE,
+    URL_RE,
+    re.compile(r"#\d+"),
+    PATH_RE,
+    re.compile(r"(?<!\S)--?[A-Za-z][\w-]*"),
+    re.compile(r"\b\d+(?:\.\d+)?\b"),
+    re.compile(r"(?:^|(?<=\s))(?:\"[^\"]+\"|'[^']+')(?=$|[\s.,;:!?)])"),
+    re.compile(r"\[[^\]]+\]|[<{][^>}]+[>}]"),
+    SOURCE_EXT_RE,
+    re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"),
+    re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b"),
+    re.compile(r"\b[A-Za-z][\w.-]*:[A-Za-z0-9][\w.-]*"),
 )
 
 FEATURE_FIELDS = "number,title,body,state,labels,comments,subIssues,url"
@@ -124,8 +162,11 @@ REVDIFF_NOTE_RE = re.compile(
 REVDIFF_FILE_RE = re.compile(r"^## (?P<file>.+) \(file-level\)$")
 REVIEW_MARKER_RE = re.compile(r"<!-- sdlc-review:n\d+:[0-9a-f]{12} -->")
 
-Approval = namedtuple("Approval", "state design approved comment reason")
+Approval = namedtuple(
+    "Approval", "state design approved comment reason criteria approved_criteria"
+)
 Acceptance = namedtuple("Acceptance", "checked text")
+AcceptanceProblem = namedtuple("AcceptanceProblem", "code level detail refusal")
 Finding = namedtuple("Finding", "code level message path")
 ReviewNote = namedtuple("ReviewNote", "file start end text")
 Ranking = namedtuple(
@@ -134,7 +175,7 @@ Ranking = namedtuple(
 RankRow = namedtuple("RankRow", "feature ranking score reason")
 TuiMode = namedtuple("TuiMode", "view feature")
 TuiBinding = namedtuple("TuiBinding", "key action label scope")
-TUI_APPROVAL_MARK = {"approved": "A", "stale": "!", "missing": "-"}
+TUI_APPROVAL_MARK = {"approved": "A", "unsealed": "U", "stale": "!", "missing": "-"}
 TUI_DESIGN_LINES = 40
 TUI_FZF_FLAGS = (
     "--layout=default", "--border", "--info=inline",
@@ -428,13 +469,37 @@ def design_hash(body):
     return hashlib.sha256(section.encode("utf-8")).hexdigest()
 
 
-def acceptance_section(body):
-    """The `## Acceptance criteria` content, or None when the section is absent."""
+def acceptance_sections(body):
+    """Every `## Acceptance criteria` section content; empty when absent."""
     if not body:
-        return None
+        return []
     text = body.replace("\r\n", "\n").replace("\r", "\n")
-    match = ACCEPTANCE_HEADER_RE.search(text)
-    return match.group(1) if match else None
+    return [match.group(1) for match in ACCEPTANCE_HEADER_RE.finditer(text)]
+
+
+def acceptance_section(body):
+    """The first `## Acceptance criteria` content, or None when absent."""
+    sections = acceptance_sections(body)
+    return sections[0] if sections else None
+
+
+def criteria_hash(body):
+    """sha256 of the checklist text with checkbox state normalized.
+
+    Checking a box is progress, not a new contract, so `[x]` hashes as `[ ]`.
+    The same canonicalization as the design hash keeps whitespace noise out.
+    """
+    sections = acceptance_sections(body)
+    if not sections:
+        return None
+    lines = [line.rstrip() for line in sections[0].split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    normalized = "\n".join(lines)
+    normalized = re.sub(r"(?m)^([ \t]*[-*][ \t]+)\[[xX]\]", r"\1[ ]", normalized)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def acceptance_items(body):
@@ -454,44 +519,144 @@ def acceptance_items(body):
     return items
 
 
+def mask_vague(text):
+    """Blank code, URLs, and paths so their contents cannot trip the vague scan."""
+    text = FENCED_CODE_RE.sub(" ", text)
+    text = INLINE_CODE_RE.sub(" ", text)
+    text = URL_RE.sub(" ", text)
+    return PATH_RE.sub(" ", text)
+
+
+def has_anchor(text):
+    """True when the text names one of the design's observation anchors."""
+    return any(pattern.search(text) for pattern in ANCHOR_RES)
+
+
+def observable(text):
+    """True when the claim or its `— Verify:` clause names an anchor.
+
+    The Verify clause is a way to state the observation, not a waiver: its
+    contents must name a command, test, path, issue, or other anchor too.
+    """
+    match = VERIFY_RE.search(text)
+    if match:
+        claim = text[: match.start()]
+        return has_anchor(claim) or has_anchor(match.group(1))
+    return has_anchor(text)
+
+
 def criterion_problem(text):
-    """(code, detail) for an empty, placeholder, or vague criterion, else None."""
+    """(code, detail) for an empty, placeholder, vague, or unobservable item."""
     text = (text or "").strip()
     if not text:
         return ("empty", "is empty")
     if PLACEHOLDER_RE.match(text):
         return ("placeholder", "is a placeholder: %r" % one_line(text))
-    match = VAGUE_RE.search(text)
+    match = VAGUE_RE.search(mask_vague(text))
     if match:
         return ("vague", "contains vague word %r: %r" % (match.group(0), one_line(text)))
+    if not observable(text):
+        return (
+            "unobservable",
+            "is not observable (no command, path, symbol, URL, issue, number, "
+            "or literal): %r" % one_line(text),
+        )
     return None
+
+
+def acceptance_problems(body):
+    """Every structural and per-item problem, in design order.
+
+    `detail` is the `check --features` wording; `refusal` is the fragment the
+    per-command refusal lines use after the issue number.
+    """
+    sections = acceptance_sections(body)
+    if not sections:
+        detail = "no '## Acceptance criteria' section"
+        return [AcceptanceProblem("acceptance-missing", "error", detail, "has " + detail)]
+    if len(sections) > 1:
+        detail = "more than one '## Acceptance criteria' section"
+        return [AcceptanceProblem("acceptance-duplicate", "error", detail, "has " + detail)]
+    section = sections[0]
+    items = []
+    nonitems = []
+    for number, line in enumerate(section.splitlines(), start=1):
+        if not line.strip():
+            continue
+        match = CHECKLIST_RE.match(line)
+        if match:
+            items.append(Acceptance(match.group("mark").lower() == "x", match.group("text").strip()))
+        else:
+            nonitems.append((number, line.strip()))
+    if not items and not nonitems:
+        return [
+            AcceptanceProblem(
+                "acceptance-empty",
+                "error",
+                "'## Acceptance criteria' has no checklist items",
+                "has no acceptance criteria items",
+            )
+        ]
+    problems = []
+    for number, line in nonitems:
+        shown = one_line(line)
+        problems.append(
+            AcceptanceProblem(
+                "acceptance-nonitem",
+                "error",
+                "non-checklist line %d: %r" % (number, shown),
+                "'## Acceptance criteria' contains a non-checklist line %d: %r"
+                % (number, shown),
+            )
+        )
+    compound = []
+    for index, item in enumerate(items, start=1):
+        problem = criterion_problem(item.text)
+        if problem:
+            code, detail = problem
+            problems.append(
+                AcceptanceProblem(
+                    "acceptance-%s" % code,
+                    "error",
+                    "item %d %s" % (index, detail),
+                    "criterion %d %s" % (index, detail),
+                )
+            )
+        if ";" in item.text:
+            compound.append(
+                AcceptanceProblem(
+                    "acceptance-compound",
+                    "warning",
+                    "item %d joins multiple claims with ';'" % index,
+                    "criterion %d joins multiple claims with ';'" % index,
+                )
+            )
+    return problems + compound
 
 
 def acceptance_findings(issue):
     """Every acceptance problem in one feature issue as a Finding."""
     path = "#%d" % issue["number"]
+    findings = [
+        Finding(problem.code, problem.level, problem.detail, path)
+        for problem in acceptance_problems(issue.get("body"))
+    ]
     items = acceptance_items(issue.get("body"))
-    if items is None:
-        return [Finding("acceptance-missing", "error", "no '## Acceptance criteria' section", path)]
-    if not items:
-        return [Finding("acceptance-empty", "error", "'## Acceptance criteria' has no checklist items", path)]
-    findings = []
-    for index, item in enumerate(items, start=1):
-        problem = criterion_problem(item.text)
-        if problem:
-            code, detail = problem
+    if items is not None:
+        unchecked = sum(not item.checked for item in items)
+        if unchecked and lifecycle_of(issue) == "done":
             findings.append(
-                Finding("acceptance-%s" % code, "error", "item %d %s" % (index, detail), path)
+                Finding(
+                    "acceptance-unchecked",
+                    "error",
+                    "%d of %d criteria unchecked on a done feature" % (unchecked, len(items)),
+                    path,
+                )
             )
-    unchecked = sum(not item.checked for item in items)
-    if unchecked and lifecycle_of(issue) == "done":
+    approved, approved_criteria, _ = approval_comment(issue)
+    if approved is not None and approved_criteria is None:
         findings.append(
-            Finding(
-                "acceptance-unchecked",
-                "error",
-                "%d of %d criteria unchecked on a done feature" % (unchecked, len(items)),
-                path,
-            )
+            Finding("acceptance-unsealed", "warning", "approval has no criteria hash (legacy)", path)
         )
     return findings
 
@@ -507,32 +672,63 @@ def open_acceptance_issues(repo):
 
 
 def approval_comment(issue):
-    # Exact match only: review text can quote an approval, and a substring match
-    # would let it re-point the approved hash.
+    """(design, criteria, comment) for the exact approval block, else (None, None, None).
+
+    A legacy approval carries only the design line; its criteria is None, which
+    is the `unsealed` state.
+    """
     for comment in reversed(issue.get("comments") or []):
         body = (comment.get("body") or "").strip()
-        match = HASH_RE.fullmatch(body)
+        match = APPROVAL_RE.fullmatch(body)
         if match:
-            return match.group(1), comment
-    return None, None
+            return match.group(1), match.group(2), comment
+    return None, None, None
 
 
 def approval_state(issue):
     """needs-reapproval beats approved; a missing hash is not approval."""
     current = design_hash(issue.get("body"))
-    approved, comment = approval_comment(issue)
+    current_criteria = criteria_hash(issue.get("body"))
+    approved, approved_criteria, comment = approval_comment(issue)
     labels = labels_of(issue)
     if current is None:
-        return Approval("missing", current, approved, comment, "no '## Design' section")
+        return Approval(
+            "missing", current, approved, comment, "no '## Design' section",
+            current_criteria, approved_criteria,
+        )
     if "status:needs-reapproval" in labels:
-        return Approval("stale", current, approved, comment, "status:needs-reapproval")
+        return Approval(
+            "stale", current, approved, comment, "status:needs-reapproval",
+            current_criteria, approved_criteria,
+        )
     if "status:approved" not in labels:
-        return Approval("missing", current, approved, comment, "no status:approved label")
+        return Approval(
+            "missing", current, approved, comment, "no status:approved label",
+            current_criteria, approved_criteria,
+        )
     if approved is None:
-        return Approval("missing", current, approved, comment, "approved without a sha256 comment")
+        return Approval(
+            "missing", current, approved, comment, "approved without a sha256 comment",
+            current_criteria, approved_criteria,
+        )
     if approved != current:
-        return Approval("stale", current, approved, comment, "design changed since approval")
-    return Approval("approved", current, approved, comment, "")
+        return Approval(
+            "stale", current, approved, comment, "design changed since approval",
+            current_criteria, approved_criteria,
+        )
+    if approved_criteria is None:
+        return Approval(
+            "unsealed", current, approved, comment, "approval has no criteria hash (legacy)",
+            current_criteria, approved_criteria,
+        )
+    if current_criteria is None or approved_criteria != current_criteria:
+        return Approval(
+            "stale", current, approved, comment, "criteria changed since approval",
+            current_criteria, approved_criteria,
+        )
+    return Approval(
+        "approved", current, approved, comment, "", current_criteria, approved_criteria
+    )
 
 
 def comment_author(comment):
@@ -1096,13 +1292,20 @@ def status_lines(feature, tasks):
         ),
         "design_sha256=%s" % (approval.design or "-"),
         "approved_sha256=%s" % (approval.approved or "-"),
+        "criteria_sha256=%s" % (approval.criteria or "-"),
+        "approved_criteria_sha256=%s" % (approval.approved_criteria or "-"),
         "approved_by=%s" % clean(comment_author(approval.comment)),
         "approved_at=%s" % clean(comment_date(approval.comment)),
         "approval=%s" % approval.state,
     ]
     if approval.state == "stale":
         lines.append(
-            "WARN: design no longer matches the approval; re-approval required (%s)"
+            "WARN: approval no longer matches; re-approval required (%s)"
+            % clean(approval.reason)
+        )
+    elif approval.state == "unsealed":
+        lines.append(
+            "WARN: approval has no criteria hash (legacy); re-approval seals it (%s)"
             % clean(approval.reason)
         )
     elif approval.state == "missing":
@@ -1156,20 +1359,33 @@ def cmd_next(args):
     approval = approval_state(feature)
     if approval.state == "stale":
         raise CliError(
-            "#%d design changed since approval (now sha256:%s, approved %s); "
+            "#%d approval is stale (now design sha256:%s, approved %s; %s); "
             "re-approval required: sdlc approve %d"
             % (
                 feature["number"],
                 (approval.design or "-")[:12],
                 (approval.approved or "missing")[:12],
+                approval.reason,
                 feature["number"],
             )
         )
-    if approval.state != "approved":
+    if approval.state not in ("approved", "unsealed"):
         raise CliError(
             "#%d is not approved (%s); ask the human, then run "
             "'sdlc approve %d'" % (feature["number"], approval.reason, feature["number"])
         )
+    problems = [
+        problem for problem in acceptance_problems(feature.get("body"))
+        if problem.level == "error"
+    ]
+    if problems:
+        lines = ["#%d has invalid acceptance criteria; refusing to start work" % feature["number"]]
+        lines.extend(
+            "  %s %s #%d: %s"
+            % (problem.level, problem.code, feature["number"], problem.detail)
+            for problem in problems
+        )
+        raise CliError("\n".join(lines))
     tasks = sub_tasks(repo, feature)
     ready = [task for task in tasks if task_state(task) == "ready"]
     if ready:
@@ -1202,6 +1418,18 @@ def cmd_approve(args):
     digest = design_hash(feature.get("body"))
     if digest is None:
         raise CliError("#%d has no '## Design' section; refusing to approve" % feature["number"])
+    problems = [
+        problem for problem in acceptance_problems(feature.get("body"))
+        if problem.level == "error"
+    ]
+    if problems:
+        raise CliError(
+            "\n".join(
+                "#%d %s; refusing to approve" % (feature["number"], problem.refusal)
+                for problem in problems
+            )
+        )
+    criteria = criteria_hash(feature.get("body"))
     prompt = "approve #%d %r design sha256:%s" % (
         feature["number"], one_line(feature.get("title") or ""), digest
     )
@@ -1210,7 +1438,11 @@ def cmd_approve(args):
     remove = ["status:needs-reapproval"] if "status:needs-reapproval" in labels_of(feature) else []
     backend = GH
     backend.edit_labels(repo, feature["number"], add=["status:approved"], remove=remove)
-    backend.comment(repo, feature["number"], body="Approved design sha256:%s" % digest)
+    backend.comment(
+        repo,
+        feature["number"],
+        body="Approved design sha256:%s\nApproved criteria sha256:%s" % (digest, criteria),
+    )
     print("approved #%d sha256:%s" % (feature["number"], digest))
 
 

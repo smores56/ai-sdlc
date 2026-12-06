@@ -19,6 +19,8 @@ DESIGN = (
 )
 DESIGN_SHA = "a7c00c28e002380560f62e5ddc98968e2b93784ce57a4fc79152353d284bffcc"
 COMMENT_AT = "2026-10-20T12:00:00Z"
+# A minimal valid section for fixtures: inline code plus an exit code anchor.
+CRITERIA = "## Acceptance criteria\n\n- [ ] `sdlc check --features` exits 0.\n"
 
 
 def write_script(bin_dir, name, source):

@@ -4,7 +4,7 @@ import json
 import unittest
 
 import sdlc_issues
-from test_sdlc_issues import DESIGN, GhTest, comment, issue, sub
+from test_sdlc_issues import CRITERIA, DESIGN, GhTest, comment, issue, sub
 
 
 def rank_block(**overrides):
@@ -61,6 +61,8 @@ def approved(number, title, ranking=None, **overrides):
     body = overrides.pop("body", None)
     if body is None:
         body = DESIGN if ranking is None else body_with(**ranking)
+    if sdlc_issues.acceptance_section(body) is None:
+        body = body.rstrip("\n") + "\n\n" + CRITERIA
     comments = overrides.pop(
         "comments",
         (comment("sam", "Approved design sha256:%s" % sdlc_issues.design_hash(body)),),

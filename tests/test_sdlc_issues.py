@@ -10,7 +10,7 @@ import tomllib
 import unittest
 from unittest import mock
 
-from support import COMMENT_AT, DESIGN, DESIGN_SHA, MODULE_DIR, run_cli, write_script
+from support import COMMENT_AT, CRITERIA, DESIGN, DESIGN_SHA, MODULE_DIR, run_cli, write_script
 
 import sdlc_issues
 
@@ -235,7 +235,7 @@ def todo_feature(**overrides):
     fields = dict(
         number=1,
         title="Reduce bespoke tooling",
-        body=DESIGN,
+        body=DESIGN + CRITERIA,
         labels=["type:feature", "repo:nix-config", "status:todo"],
     )
     fields.update(overrides)
@@ -246,12 +246,20 @@ def approved_feature(**overrides):
     fields = dict(
         number=1,
         title="Reduce bespoke tooling",
-        body=DESIGN,
+        body=DESIGN + CRITERIA,
         labels=("type:feature", "repo:nix-config", "status:todo", "status:approved"),
-        comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
         sub_issues=(sub(10, "T1: Build"), sub(11, "T2: Wire")),
     )
     fields.update(overrides)
+    if "comments" not in overrides:
+        body = fields["body"]
+        fields["comments"] = (
+            comment(
+                "sam",
+                "Approved design sha256:%s\nApproved criteria sha256:%s"
+                % (sdlc_issues.design_hash(body), sdlc_issues.criteria_hash(body)),
+            ),
+        )
     return issue(**fields)
 
 
@@ -577,6 +585,42 @@ class NextTest(GhTest):
         self.assertIn("not approved", out.stderr)
         self.assertIn("approve", out.stderr)
 
+    def test_next_allows_an_unsealed_legacy_approval(self):
+        self.ready_fixture(
+            comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
+        )
+        out = self.run_cli("next", "1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("#10", out.stdout)
+
+    def test_next_refuses_invalid_criteria(self):
+        self.ready_fixture(
+            body=DESIGN + "## Acceptance criteria\n\n- [ ] Make the UI better.\n",
+            comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
+        )
+        out = self.run_cli("next", "1")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(
+            out.stderr.strip().splitlines(),
+            [
+                "#1 has invalid acceptance criteria; refusing to start work",
+                "  error acceptance-vague #1: item 1 contains vague word 'better': "
+                "'Make the UI better.'",
+            ],
+        )
+
+    def test_next_refuses_missing_criteria(self):
+        self.ready_fixture(
+            body=DESIGN,
+            comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
+        )
+        out = self.run_cli("next", "1")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(
+            "  error acceptance-missing #1: no '## Acceptance criteria' section",
+            out.stderr,
+        )
+
 
 class ApproveTest(GhTest):
     def setUp(self):
@@ -602,9 +646,58 @@ class ApproveTest(GhTest):
         self.assertEqual(len(comments), 1)
         self.assertEqual(
             comments[0][comments[0].index("--body") + 1],
-            "Approved design sha256:%s" % DESIGN_SHA,
+            "Approved design sha256:%s\nApproved criteria sha256:%s"
+            % (DESIGN_SHA, sdlc_issues.criteria_hash(self.feature["body"])),
         )
         self.assertIn("sha256:%s" % DESIGN_SHA, out.stdout)
+
+    def test_refuses_every_invalid_criteria_shape(self):
+        cases = (
+            ("", "#1 has no '## Acceptance criteria' section; refusing to approve"),
+            ("## Acceptance criteria\n\n",
+             "#1 has no acceptance criteria items; refusing to approve"),
+            ("## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n\n"
+             "## Acceptance criteria\n\n- [ ] `sdlc show` exits 0.\n",
+             "#1 has more than one '## Acceptance criteria' section; refusing to approve"),
+            ("## Acceptance criteria\n\nAll of the above.\n",
+             "#1 '## Acceptance criteria' contains a non-checklist line 2: "
+             "'All of the above.'; refusing to approve"),
+            ("## Acceptance criteria\n\n- [ ] TBD\n",
+             "#1 criterion 1 is a placeholder: 'TBD'; refusing to approve"),
+            ("## Acceptance criteria\n\n- [ ] Make the UI better.\n",
+             "#1 criterion 1 contains vague word 'better': 'Make the UI better.'; "
+             "refusing to approve"),
+            ("## Acceptance criteria\n\n- [ ] The system is reliable.\n",
+             "#1 criterion 1 is not observable (no command, path, symbol, URL, issue, "
+             "number, or literal): 'The system is reliable.'; refusing to approve"),
+        )
+        for section, expected in cases:
+            with self.subTest(expected=expected):
+                self.reset_calls()
+                self.serve_feature(todo_feature(body=DESIGN + section))
+                out = self.run_cli("approve", "1", "--yes")
+                self.assertEqual(out.returncode, 1)
+                self.assertEqual(out.stderr.strip(), expected)
+                self.assertEqual(self.calls_for("issue", "edit"), [])
+                self.assertEqual(self.calls_for("issue", "comment"), [])
+
+    def test_every_finding_prints_before_refusing(self):
+        body = DESIGN + (
+            "## Acceptance criteria\n\n- [ ] TBD\n- [ ] Make it better.\n"
+        )
+        self.serve_feature(todo_feature(body=body))
+        out = self.run_cli("approve", "1", "--yes")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(
+            out.stderr.strip().splitlines(),
+            [
+                "#1 criterion 1 is a placeholder: 'TBD'; refusing to approve",
+                "#1 criterion 2 contains vague word 'better': 'Make it better.'; "
+                "refusing to approve",
+            ],
+        )
+        self.assertEqual(self.calls_for("issue", "edit"), [])
+        self.assertEqual(self.calls_for("issue", "comment"), [])
 
     def test_refuses_non_feature(self):
         task = issue(10, "Task", DESIGN, ["status:todo"])
@@ -623,13 +716,76 @@ class ApproveTest(GhTest):
         self.assertEqual(edit[edit.index("--remove-label") + 1], "status:needs-reapproval")
 
 
+class CriteriaSealTest(unittest.TestCase):
+    BODY = DESIGN + "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n"
+
+    def state(self, body=None, approved_body=None, labels=None):
+        body = self.BODY if body is None else body
+        approved_body = body if approved_body is None else approved_body
+        labels = labels or ("type:feature", "status:approved")
+        seal = "Approved design sha256:%s\nApproved criteria sha256:%s" % (
+            sdlc_issues.design_hash(approved_body),
+            sdlc_issues.criteria_hash(approved_body),
+        )
+        feature = issue(1, "Feature", body, list(labels))
+        feature["comments"] = [comment("sam", seal)]
+        return sdlc_issues.approval_state(feature)
+
+    def test_approved_when_both_hashes_match(self):
+        approval = self.state()
+        self.assertEqual(approval.state, "approved")
+        self.assertEqual(approval.approved_criteria, sdlc_issues.criteria_hash(self.BODY))
+
+    def test_checkbox_state_does_not_stale_the_seal(self):
+        checked = self.BODY.replace("- [ ]", "- [x]")
+        self.assertEqual(self.state(body=checked).state, "approved")
+
+    def test_changed_criteria_text_is_stale(self):
+        old = DESIGN + "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n"
+        new = DESIGN + "## Acceptance criteria\n\n- [ ] `sdlc show` exits 0.\n"
+        approval = self.state(body=new, approved_body=old)
+        self.assertEqual(approval.state, "stale")
+        self.assertEqual(approval.reason, "criteria changed since approval")
+        self.assertNotEqual(approval.criteria, approval.approved_criteria)
+
+    def test_changed_design_is_stale(self):
+        old = DESIGN.replace("Use GitHub issues.", "Use a different tracker.") + CRITERIA
+        approval = self.state(approved_body=old)
+        self.assertEqual(approval.state, "stale")
+        self.assertEqual(approval.reason, "design changed since approval")
+
+    def test_one_line_approval_is_unsealed(self):
+        feature = issue(1, "Feature", self.BODY,
+                        ["type:feature", "status:approved"])
+        feature["comments"] = [
+            comment("sam", "Approved design sha256:%s" % DESIGN_SHA)
+        ]
+        approval = sdlc_issues.approval_state(feature)
+        self.assertEqual(approval.state, "unsealed")
+        self.assertIsNone(approval.approved_criteria)
+
+    def test_approval_comment_parses_both_lines_only(self):
+        feature = issue(1, "Feature", self.BODY, ["type:feature", "status:approved"])
+        seal = "Approved design sha256:%s\nApproved criteria sha256:%s" % (
+            DESIGN_SHA, sdlc_issues.criteria_hash(self.BODY)
+        )
+        feature["comments"] = [comment("sam", seal)]
+        design, criteria, parsed = sdlc_issues.approval_comment(feature)
+        self.assertEqual(design, DESIGN_SHA)
+        self.assertEqual(criteria, sdlc_issues.criteria_hash(self.BODY))
+        self.assertEqual(parsed["body"], seal)
+
+        feature["comments"] = [comment("sam", "> %s" % seal.replace("\n", "\n> "))]
+        self.assertEqual(sdlc_issues.approval_comment(feature), (None, None, None))
+
+
 class NewTest(GhTest):
     def test_parses_printed_url_and_labels_the_code_repo(self):
         self.serve("create_url.txt", "https://github.com/test/repo/issues/7\n")
         out = self.run_cli(
             "new", "my-feature", "--repo", "acme/widget",
             "--criterion", "sdlc list exits 0.",
-            "--criterion", "sdlc check reports no findings.",
+            "--criterion", "`sdlc check --features` exits 0.",
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#7", out.stdout)
@@ -642,7 +798,7 @@ class NewTest(GhTest):
         self.assertIn("## Design", body)
         self.assertIn("## Plan", body)
         self.assertIn(
-            "## Acceptance criteria\n\n- [ ] sdlc list exits 0.\n- [ ] sdlc check reports no findings.",
+            "## Acceptance criteria\n\n- [ ] sdlc list exits 0.\n- [ ] `sdlc check --features` exits 0.",
             body,
         )
         self.assertEqual(create[create.index("--title") + 1], "my feature")
@@ -651,7 +807,7 @@ class NewTest(GhTest):
         self.serve("create_url.txt", "https://github.com/test/repo/issues/8\n")
         out = self.run_cli(
             "new", "my-feature", "--repo", "acme/widget", "--title", "My Thing",
-            "--criterion", "sdlc show prints the body.",
+            "--criterion", "`sdlc show` prints the body.",
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         create = self.calls_for("issue", "create")[0]
@@ -680,11 +836,57 @@ class NewTest(GhTest):
         )
         self.assertEqual(out.returncode, 1)
         self.assertIn("vague", out.stderr)
+        self.assertEqual(
+            out.stderr.strip(),
+            "criterion 1 contains vague word 'better': 'Make the UI better.'",
+        )
+
+    def test_refuses_an_unobservable_criterion(self):
+        out = self.run_cli(
+            "new", "my-feature", "--repo", "acme/widget",
+            "--criterion", "The system is reliable.",
+        )
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(
+            out.stderr.strip(),
+            "criterion 1 is not observable (no command, path, symbol, URL, issue, "
+            "number, or literal): 'The system is reliable.'",
+        )
+        self.assertEqual(self.calls_for("issue", "create"), [])
+
+    def test_every_new_refusal_line(self):
+        cases = (
+            ((), "sdlc new needs at least one --criterion"),
+            (("",), "criterion 1 is empty"),
+            (("TBD",), "criterion 1 is a placeholder: 'TBD'"),
+            (("Make the UI better.",),
+             "criterion 1 contains vague word 'better': 'Make the UI better.'"),
+            (("The system is reliable.",),
+             "criterion 1 is not observable (no command, path, symbol, URL, issue, "
+             "number, or literal): 'The system is reliable.'"),
+        )
+        for extra, expected in cases:
+            with self.subTest(expected=expected):
+                argv = ["new", "my-feature", "--repo", "acme/widget"]
+                for criterion in extra:
+                    argv += ["--criterion", criterion]
+                out = self.run_cli(*argv)
+                self.assertEqual(out.returncode, 1)
+                self.assertEqual(out.stderr.strip(), expected)
+                self.assertEqual(self.calls_for("issue", "create"), [])
 
 
 class AcceptanceTest(unittest.TestCase):
     def body(self, section):
         return DESIGN + section
+
+    def section(self, *items):
+        return self.body(
+            "## Acceptance criteria\n\n" + "".join("- [ ] %s\n" % item for item in items)
+        )
+
+    def problems(self, *items):
+        return sdlc_issues.acceptance_problems(self.section(*items))
 
     def test_missing_empty_and_items_are_distinct(self):
         self.assertIsNone(sdlc_issues.acceptance_section(DESIGN))
@@ -697,14 +899,155 @@ class AcceptanceTest(unittest.TestCase):
             [sdlc_issues.Acceptance(False, "sdlc check exits 0."), sdlc_issues.Acceptance(True, "old item.")],
         )
 
-    def test_rejects_empty_placeholder_and_vague_items(self):
-        for text in ("", "   ", "TBD", "Pending", "...", "<criterion>"):
+    def test_s1_exactly_one_section(self):
+        codes = [problem.code for problem in self.problems()]
+        self.assertNotIn("acceptance-missing", codes)
+        duplicate = self.body(
+            "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n\n"
+            "## Acceptance criteria\n\n- [ ] `sdlc show` exits 0.\n"
+        )
+        self.assertEqual(
+            [problem.code for problem in sdlc_issues.acceptance_problems(duplicate)],
+            ["acceptance-duplicate"],
+        )
+        self.assertEqual(
+            sdlc_issues.acceptance_problems(DESIGN)[0].code, "acceptance-missing"
+        )
+
+    def test_s2_at_least_one_item(self):
+        problems = sdlc_issues.acceptance_problems(self.body("## Acceptance criteria\n\n"))
+        self.assertEqual([problem.code for problem in problems], ["acceptance-empty"])
+        self.assertEqual(problems[0].refusal, "has no acceptance criteria items")
+
+    def test_s3_every_non_blank_line_is_a_checklist_item(self):
+        body = self.body("## Acceptance criteria\n\nAll of the above.\n")
+        problems = sdlc_issues.acceptance_problems(body)
+        self.assertEqual([problem.code for problem in problems], ["acceptance-nonitem"])
+        self.assertEqual(problems[0].detail, "non-checklist line 2: 'All of the above.'")
+        self.assertEqual(
+            problems[0].refusal,
+            "'## Acceptance criteria' contains a non-checklist line 2: 'All of the above.'",
+        )
+        mixed = self.body(
+            "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\nAll of the above.\n"
+        )
+        self.assertIn(
+            "acceptance-nonitem",
+            [problem.code for problem in sdlc_issues.acceptance_problems(mixed)],
+        )
+
+    def test_s4_header_match_is_case_insensitive_and_flexible(self):
+        for header in (
+            "## Acceptance criteria",
+            "## acceptance CRITERIA",
+            "##   Acceptance   criteria   ",
+        ):
+            with self.subTest(header=header):
+                body = DESIGN + header + "\n\n- [ ] `sdlc check` exits 0.\n"
+                self.assertEqual(
+                    sdlc_issues.acceptance_items(body),
+                    [sdlc_issues.Acceptance(False, "`sdlc check` exits 0.")],
+                )
+
+    def test_v1_empty_is_rejected(self):
+        for text in ("", "   "):
             with self.subTest(text=text):
-                self.assertIsNotNone(sdlc_issues.criterion_problem(text))
-        for text in ("Make it better.", "Be robust.", "Improve the output.", "A reasonable default.", "Documented as needed."):
+                self.assertEqual(sdlc_issues.criterion_problem(text)[0], "empty")
+
+    def test_v2_placeholder_set_is_rejected(self):
+        for text in ("TBD", "TBA", "TBC", "TODO", "pending", "N/A", "none",
+                     "to be determined", "...", "<criterion>", "{criterion}"):
             with self.subTest(text=text):
-                code, _ = sdlc_issues.criterion_problem(text)
+                self.assertEqual(sdlc_issues.criterion_problem(text)[0], "placeholder")
+
+    def test_v3_each_vague_word_is_rejected(self):
+        cases = {
+            "better": "Make it better.",
+            "robust": "Be robust.",
+            "improve": "Improve the output.",
+            "improved": "Improved output.",
+            "improvement": "An improvement.",
+            "reasonable": "A reasonable default.",
+            "as needed": "Documented as needed.",
+            "appropriate": "Appropriate behavior.",
+            "proper": "Proper handling.",
+            "properly": "Handle it properly.",
+        }
+        for word, text in cases.items():
+            with self.subTest(word=word):
+                code, detail = sdlc_issues.criterion_problem(text)
                 self.assertEqual(code, "vague")
+                self.assertIn("vague word", detail)
+
+    def test_v3_masks_inline_code_fenced_code_urls_and_paths(self):
+        self.assertIsNone(
+            sdlc_issues.criterion_problem(
+                "`improve` at https://example.com/improve and /srv/improve/thing"
+            )
+        )
+        self.assertEqual(
+            sdlc_issues.mask_vague("```\nimprove\n```\nkeep improve").strip(), "keep improve"
+        )
+        code, detail = sdlc_issues.criterion_problem("Use `improve` to improve output.")
+        self.assertEqual(code, "vague")
+        self.assertIn("'improve'", detail)
+
+    def test_v4_every_anchor_form_passes(self):
+        for text in (
+            "`sdlc check --features` exits 0.",
+            "https://github.com/smores56/ai-sdlc/issues/1426 is linked.",
+            "Closes #1426.",
+            "tests/reload.bats covers the reload.",
+            "Pass --features.",
+            "Exits 0.",
+            "Wait 5 minutes.",
+            "3 tests cover it.",
+            "Prints 'ok'.",
+            "Prints [ok].",
+            "Edits sdlc_issues.py.",
+            "Calls clean_env before start.",
+            "Agents-dispatch refuses a slug a live session owns.",
+            "Label status:done is applied.",
+            "The reload is idle-gated — Verify: tests/reload.bats",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(sdlc_issues.criterion_problem(text))
+
+    def test_v4_verify_clause_still_needs_an_anchor(self):
+        code, _ = sdlc_issues.criterion_problem(
+            "Never sends zellij keystrokes — Verify: read the diff"
+        )
+        self.assertEqual(code, "unobservable")
+
+    def test_six_strings_that_passed_before_are_now_unobservable(self):
+        for text in (
+            "The system is reliable.",
+            "The behavior is correct.",
+            "Users will be happy.",
+            "It works as expected.",
+            "We handle all of the cases.",
+            "Never sends zellij keystrokes — Verify: read the diff",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(sdlc_issues.criterion_problem(text)[0], "unobservable")
+
+    def test_v5_compound_is_only_a_warning(self):
+        problems = self.problems("`sdlc check` exits 0; `sdlc show` prints the body.")
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0].code, "acceptance-compound")
+        self.assertEqual(problems[0].level, "warning")
+
+    def test_criteria_hash_normalizes_checkbox_state(self):
+        unchecked = self.section("`sdlc check` exits 0.")
+        checked = self.body("## Acceptance criteria\n\n- [x] `sdlc check` exits 0.\n")
+        self.assertEqual(
+            sdlc_issues.criteria_hash(unchecked), sdlc_issues.criteria_hash(checked)
+        )
+        changed = self.section("`sdlc show` exits 0.")
+        self.assertNotEqual(
+            sdlc_issues.criteria_hash(unchecked), sdlc_issues.criteria_hash(changed)
+        )
+        self.assertIsNone(sdlc_issues.criteria_hash(DESIGN))
 
     def test_observable_statement_is_clean(self):
         self.assertIsNone(
@@ -725,7 +1068,7 @@ class CheckFeaturesTest(GhTest):
         self.serve_feature(todo_feature(body=DESIGN + section, labels=list(labels)))
 
     def test_missing_section_is_an_error(self):
-        self.serve_feature(todo_feature())
+        self.serve_feature(todo_feature(body=DESIGN))
         out = self.check()
         self.assertEqual(out.returncode, 1)
         self.assertIn("error  acceptance-missing  #1", out.stdout)
@@ -736,6 +1079,24 @@ class CheckFeaturesTest(GhTest):
         out = self.check()
         self.assertEqual(out.returncode, 1)
         self.assertIn("error  acceptance-empty  #1", out.stdout)
+
+    def test_duplicate_section_is_an_error(self):
+        self.serve_acceptance(
+            "## Acceptance criteria\n\n- [ ] `sdlc check` exits 0.\n\n"
+            "## Acceptance criteria\n\n- [ ] `sdlc show` exits 0.\n"
+        )
+        out = self.check()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("error  acceptance-duplicate  #1", out.stdout)
+
+    def test_nonitem_line_is_an_error(self):
+        self.serve_acceptance("## Acceptance criteria\n\nAll of the above.\n")
+        out = self.check()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(
+            "error  acceptance-nonitem  #1: non-checklist line 2: 'All of the above.'",
+            out.stdout,
+        )
 
     def test_vague_item_is_an_error(self):
         self.serve_acceptance("## Acceptance criteria\n\n- [ ] Improve the tooling.\n")
@@ -750,11 +1111,48 @@ class CheckFeaturesTest(GhTest):
         self.assertEqual(out.returncode, 1)
         self.assertIn("error  acceptance-placeholder  #1", out.stdout)
 
+    def test_unobservable_item_is_an_error(self):
+        self.serve_acceptance("## Acceptance criteria\n\n- [ ] The system is reliable.\n")
+        out = self.check()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(
+            "error  acceptance-unobservable  #1: item 1 is not observable "
+            "(no command, path, symbol, URL, issue, number, or literal): "
+            "'The system is reliable.'",
+            out.stdout,
+        )
+
+    def test_compound_item_only_warns(self):
+        self.serve_acceptance(
+            "## Acceptance criteria\n\n"
+            "- [ ] `sdlc check` exits 0; `sdlc show` prints the body.\n"
+        )
+        out = self.check()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(
+            "warning  acceptance-compound  #1: item 1 joins multiple claims with ';'",
+            out.stdout,
+        )
+        self.assertIn("ok: 1 feature(s)", out.stdout)
+
+    def test_unsealed_legacy_approval_only_warns(self):
+        feature = todo_feature(
+            comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),)
+        )
+        self.serve_feature(feature)
+        out = self.check()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(
+            "warning  acceptance-unsealed  #1: approval has no criteria hash (legacy)",
+            out.stdout,
+        )
+        self.assertIn("ok: 1 feature(s)", out.stdout)
+
     def test_valid_criteria_are_clean(self):
         self.serve_acceptance(
             "## Acceptance criteria\n\n"
             "- [ ] sdlc check exits 0 on the backfilled registry.\n"
-            "- [x] The fixture is in the repository.\n"
+            "- [x] tests/fixtures/registry.bats is in the repository.\n"
         )
         out = self.check()
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -789,7 +1187,7 @@ class CheckFeaturesTest(GhTest):
 class TaskTest(GhTest):
     def setUp(self):
         super().setUp()
-        body = DESIGN + "\n- [ ] T2: Wire (#12)\n"
+        body = DESIGN + "\n- [ ] T2: Wire (#12)\n\n" + CRITERIA
         self.serve_feature(
             approved_feature(
                 body=body,
@@ -1076,7 +1474,7 @@ class ReviewCliTest(GhTest):
         self.assertIn("--wrap", args)
         self.assertEqual(args[args.index("--stdin-name") + 1], "issue-1.md")
         with open(os.path.join(self.state, "reviewed-body.md")) as fh:
-            self.assertEqual(fh.read(), DESIGN)
+            self.assertEqual(fh.read(), approved_feature()["body"])
 
     def test_posts_one_aggregated_comment_with_quotes(self):
         self.export()
