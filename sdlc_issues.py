@@ -1,0 +1,2102 @@
+#!/usr/bin/env python3
+"""Stateless sdlc CLI: GitHub Issues are the system of record.
+
+Feature = issue labeled type:feature; tasks = sub-issues with blocked-by
+links; approval = the status:approved label plus a comment holding the
+canonical design hash.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import namedtuple
+from contextlib import redirect_stderr, redirect_stdout
+
+DEFAULT_REGISTRY_DIR = "registry"
+PAGE_SIZE = 100
+HASH_RE = re.compile(r"(?m)^[ \t]*Approved design sha256:([0-9a-f]{64})[ \t]*$")
+TERMINAL = ("done", "canceled")
+
+# A ranking block is fenced YAML named `ranking`; comments backfill it when a
+# body cannot be rewritten. The parser below is deliberately a subset: the
+# project has no YAML dependency and the block is a flat map.
+RANKING_FENCE_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[ \t]*"
+    r"(?P<info>(?:yaml[ \t]+ranking|ranking[ \t]+yaml|ranking))[ \t]*$",
+    re.IGNORECASE,
+)
+RANKING_THEMES = ("tooling", "system", "site")
+RANKING_TIMINGS = ("any", "window", "human", "seasonal")
+RANKING_EFFORTS = ("S", "M", "L")
+RANKING_DEFAULTS = {
+    "impact": 3,
+    "risk": 3,
+    "effort": "M",
+    "theme": "system",
+    "timing": "any",
+    "unblocks": (),
+    "after": (),
+    "hold": False,
+}
+# Scheduled work comes before work that can fill any slot; seasonal is last.
+RANKING_LANES = {"window": 0, "human": 1, "any": 2, "seasonal": 3}
+EFFORT_WEIGHT = {"S": 1.0, "M": 1.8, "L": 3.0}
+
+# Acceptance criteria are a machine-readable checklist: goal mode reads the
+# section, so a section with prose or unchecked boxes must not look valid.
+ACCEPTANCE_HEADER_RE = re.compile(
+    r"(?ims)^##[ \t]+Acceptance criteria[ \t]*\n(.*?)(?=^## |\Z)"
+)
+CHECKLIST_RE = re.compile(
+    r"^[ \t]*[-*][ \t]+\[(?P<mark>[ xX])\][ \t]+(?P<text>\S.*?)[ \t]*$"
+)
+PLACEHOLDER_RE = re.compile(
+    r"^(?:tbd|tba|tbc|todo|to do|pending|placeholder|n/?a|none|"
+    r"to be (?:determined|decided)|\.{3,}|<[^>]*>|\{[^}]*\})$",
+    re.IGNORECASE,
+)
+VAGUE_RE = re.compile(
+    r"\b(?:better|robust|improv(?:e|ed|es|ing|ement)|reasonable|as needed|"
+    r"appropriate|proper|properly)\b",
+    re.IGNORECASE,
+)
+
+FEATURE_FIELDS = "number,title,body,state,labels,comments,subIssues,url"
+TASK_FIELDS = "number,title,state,labels,blockedBy"
+NODE_FIELDS = "number,title,state,labels"
+
+FEATURE_GRAPH_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number title body state url
+      labels(first: 50) { nodes { name } }
+      comments(last: 100) { nodes { author { login } body createdAt } }
+      subIssues(first: 100) {
+        nodes {
+          number title state
+          labels(first: 50) { nodes { name } }
+          blockedBy(first: 50) { nodes { number state title } }
+        }
+      }
+    }
+  }
+}
+"""
+
+# One round trip for the whole dashboard. At these limits the requested
+# nodes are ~415k, under GraphQL's 500k cap. The per-feature
+# FEATURE_GRAPH_QUERY remains the authority for status/next, so a task with
+# more than 20 blockers can read "ready" here and "blocked" there.
+TUI_SNAPSHOT_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, states: [OPEN], labels: ["type:feature"],
+           orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number title body state url
+        labels(first: 50) { nodes { name } }
+        comments(last: 100) { nodes { author { login } body createdAt } }
+        subIssues(first: 100) {
+          nodes {
+            number title state url
+            labels(first: 20) { nodes { name } }
+            blockedBy(first: 20) { nodes { number state title } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+REVDIFF_NOTE_RE = re.compile(
+    r"^## (?P<file>.+?):(?P<start>\d+)(?:-(?P<end>\d+))? \((?P<type>\+|-| )\)$"
+)
+REVDIFF_FILE_RE = re.compile(r"^## (?P<file>.+) \(file-level\)$")
+REVIEW_MARKER_RE = re.compile(r"<!-- sdlc-review:n\d+:[0-9a-f]{12} -->")
+
+Approval = namedtuple("Approval", "state design approved comment reason")
+Acceptance = namedtuple("Acceptance", "checked text")
+Finding = namedtuple("Finding", "code level message path")
+ReviewNote = namedtuple("ReviewNote", "file start end text")
+Ranking = namedtuple(
+    "Ranking", "impact risk effort theme timing unblocks after hold source"
+)
+RankRow = namedtuple("RankRow", "feature ranking score reason")
+TuiMode = namedtuple("TuiMode", "view feature")
+TuiBinding = namedtuple("TuiBinding", "key action label scope")
+TUI_APPROVAL_MARK = {"approved": "A", "stale": "!", "missing": "-"}
+TUI_DESIGN_LINES = 40
+TUI_FZF_FLAGS = (
+    "--layout=default", "--border", "--info=inline",
+    "--id-nth=1", "--track", "--prompt", "sdlc> ",
+    "--preview-window", "up:60%,border-bottom,wrap",
+)
+# key, helper action, header label, where it applies. This table drives the
+# header and the fzf bindings; `tui_key` dispatches on the same action names
+# and enforces the scope, because fzf's bindings are fixed for the session.
+TUI_BINDINGS = (
+    TuiBinding("alt-s", "show", "show", "both"),
+    TuiBinding("alt-n", "next", "next", "features"),
+    TuiBinding("alt-a", "approve", "approve", "features"),
+    TuiBinding("alt-c", "complete", "complete", "features"),
+    TuiBinding("alt-x", "cancel", "cancel", "features"),
+    TuiBinding("alt-v", "review", "review", "features"),
+    TuiBinding("alt-o", "open", "open", "both"),
+    TuiBinding("alt-t", "start", "start", "tasks"),
+    TuiBinding("alt-e", "finish", "done", "tasks"),
+    TuiBinding("alt-g", "abandon", "cancel", "tasks"),
+)
+
+
+class CliError(Exception):
+    pass
+
+
+_CONTROL = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+
+
+def clean(value):
+    """Strip control characters: issue text is untrusted and reaches the terminal."""
+    return _CONTROL.sub("", value) if isinstance(value, str) else value
+
+
+def one_line(value):
+    return clean(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def gh(*args, input=None):
+    try:
+        proc = subprocess.run(["gh", *args], capture_output=True, text=True, input=input)
+    except FileNotFoundError:
+        raise CliError("gh not found on PATH")
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or "exit %d" % proc.returncode
+        raise CliError("gh %s failed: %s" % (" ".join(args[:2]), detail))
+    return proc.stdout
+
+
+def gh_json(*args, input=None, error=None):
+    out = gh(*args, input=input)
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise CliError(error or "gh %s returned invalid JSON" % " ".join(args[:2]))
+
+
+def fetch_issue(repo, number, fields=FEATURE_FIELDS):
+    return GH.view_issue(repo, number, fields)
+
+
+def split_repo(repo, what="registry repo"):
+    if "/" not in repo:
+        raise CliError("%s must be owner/name, got %r" % (what, repo))
+    return repo.split("/", 1)
+
+
+class GhTransport:
+    name = "gh"
+
+    def list_issues(self, repo, state="open", limit=500):
+        return gh_json(
+            "issue", "list", "--repo", repo,
+            "--state", state,
+            "--json", FEATURE_FIELDS, "--limit", str(limit),
+        )
+
+    def view_issue(self, repo, number, fields=FEATURE_FIELDS):
+        return gh_json("issue", "view", str(number), "--repo", repo, "--json", fields)
+
+    def feature_graph(self, repo, number):
+        owner, name = split_repo(repo)
+        payload = gh_json(
+            "api", "graphql",
+            "-F", "owner=%s" % owner,
+            "-F", "name=%s" % name,
+            "-F", "number=%d" % int(number),
+            "-f", "query=%s" % FEATURE_GRAPH_QUERY,
+            error="gh api graphql returned an unexpected payload",
+        )
+        return feature_graph_issue(payload, repo, number)
+
+    def edit_labels(self, repo, number, add=(), remove=()):
+        if not add and not remove:
+            return
+        command = ["issue", "edit", str(number), "--repo", repo]
+        for name in add:
+            command += ["--add-label", name]
+        for name in remove:
+            command += ["--remove-label", name]
+        gh(*command)
+
+    def edit_task(self, repo, number, title=None, add_blocked_by=(), remove_blocked_by=()):
+        if title is None and not add_blocked_by and not remove_blocked_by:
+            return
+        command = ["issue", "edit", str(number), "--repo", repo]
+        if title is not None:
+            command += ["--title", title]
+        for blocker in add_blocked_by:
+            command += ["--add-blocked-by", str(blocker)]
+        for blocker in remove_blocked_by:
+            command += ["--remove-blocked-by", str(blocker)]
+        gh(*command)
+
+    def close_issue(self, repo, number):
+        gh("issue", "close", str(number), "--repo", repo)
+
+    def create_issue(self, repo, title, body, labels=(), parent=None, blocked_by=()):
+        command = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
+        for label in labels:
+            command += ["--label", label]
+        if parent is not None:
+            command += ["--parent", str(parent)]
+        if blocked_by:
+            command += ["--blocked-by", ",".join(str(number) for number in blocked_by)]
+        return gh(*command)
+
+    def comment(self, repo, number, body=None, editor=False, body_file=False):
+        command = ["issue", "comment", str(number), "--repo", repo]
+        if editor:
+            return gh(*command, "--editor")
+        if body_file:
+            # Review notes can outgrow argv.
+            return gh(*command, "--body-file", "-", input=body)
+        return gh(*command, "--body", body)
+
+
+
+
+GH = GhTransport()
+
+
+def repo_path(repo, suffix=""):
+    owner, name = split_repo(repo)
+    return "/repos/%s/%s%s" % (path_quote(owner), path_quote(name), suffix)
+
+
+def rest_issue(data):
+    """Project a REST issue onto gh's `--json` shape."""
+    return {
+        "number": int(data["number"]),
+        "title": data.get("title") or "",
+        "body": data.get("body") or "",
+        "state": (data.get("state") or "").upper(),
+        "labels": [
+            {"name": entry.get("name")}
+            for entry in data.get("labels") or []
+            if entry.get("name")
+        ],
+        "url": data.get("html_url") or "",
+    }
+
+
+def http_error_detail(exc):
+    raw = exc.read().decode("utf-8", "replace").strip()
+    try:
+        message = json.loads(raw).get("message")
+    except (ValueError, AttributeError):
+        message = None
+    return message or raw[:500] or "HTTP %d" % exc.code
+
+
+def edit_message():
+    editor = (
+        os.environ.get("GIT_EDITOR")
+        or os.environ.get("VISUAL")
+        or os.environ.get("EDITOR")
+        or "vi"
+    )
+    with tempfile.TemporaryDirectory(prefix="sdlc-comment-") as tmp:
+        path = os.path.join(tmp, "comment.md")
+        with open(path, "w"):
+            pass
+        try:
+            proc = subprocess.run(shlex.split(editor) + [path])
+        except FileNotFoundError:
+            raise CliError("editor not found on PATH: %s" % editor)
+        if proc.returncode != 0:
+            raise CliError("editor exited %d" % proc.returncode)
+        with open(path) as fh:
+            return fh.read().rstrip()
+
+
+def normalize_feature_issue(issue):
+    issue["body"] = issue.get("body") or ""
+    issue["labels"] = node_list(issue.get("labels"))
+    issue["comments"] = node_list(issue.get("comments"))
+    tasks = node_list(issue.get("subIssues"))
+    for task in tasks:
+        task["labels"] = node_list(task.get("labels"))
+    issue["subIssues"] = {"nodes": tasks, "totalCount": len(tasks)}
+    return issue
+
+
+def feature_graph_issue(payload, repo, number):
+    try:
+        issue = payload["data"]["repository"]["issue"]
+    except (KeyError, TypeError):
+        raise CliError("gh api graphql returned an unexpected payload")
+    if not issue:
+        raise CliError("issue #%s not found in %s" % (number, repo))
+    return normalize_feature_issue(issue)
+
+
+def normalize_snapshot(payload):
+    try:
+        repository = payload["data"]["repository"]
+    except (KeyError, TypeError):
+        raise CliError("gh api graphql returned an unexpected payload")
+    if not repository or "issues" not in repository:
+        raise CliError("gh api graphql returned an unexpected payload")
+    return [normalize_feature_issue(issue) for issue in node_list(repository.get("issues"))]
+
+
+def registry_repo():
+    repo = os.environ.get("SDLC_REPO")
+    if not repo:
+        raise CliError("SDLC_REPO is not set; export it or pass --repo")
+    return repo
+
+
+def node_list(value):
+    """Accept both GraphQL's {nodes,totalCount} and plain arrays."""
+    if isinstance(value, dict):
+        return value.get("nodes") or []
+    return value or []
+
+
+def labels_of(issue):
+    return {entry.get("name") for entry in issue.get("labels") or [] if entry.get("name")}
+
+
+def lifecycle_of(issue):
+    labels = labels_of(issue)
+    for status in ("done", "canceled", "in-progress", "todo"):
+        if "status:%s" % status in labels:
+            return status
+    return None
+
+
+def display_status(issue):
+    return lifecycle_of(issue) or ("closed" if issue.get("state") == "CLOSED" else "open")
+
+
+def repo_names(issue):
+    names = sorted(name[len("repo:") :] for name in labels_of(issue) if name.startswith("repo:"))
+    return ",".join(names)
+
+
+DESIGN_HEADER_RE = re.compile(r"(?ms)^## Design[ \t]*\n(.*?)(?=^## |\Z)")
+
+
+def design_section(body):
+    """Canonical `## Design` content, or None.
+
+    LF line endings, no trailing whitespace, no blank edges, no final
+    newline: edits that keep the meaning keep the hash.
+    """
+    if not body:
+        return None
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    match = DESIGN_HEADER_RE.search(text)
+    if not match:
+        return None
+    lines = [line.rstrip() for line in match.group(1).split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def design_hash(body):
+    section = design_section(body)
+    if section is None:
+        return None
+    return hashlib.sha256(section.encode("utf-8")).hexdigest()
+
+
+def acceptance_section(body):
+    """The `## Acceptance criteria` content, or None when the section is absent."""
+    if not body:
+        return None
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    match = ACCEPTANCE_HEADER_RE.search(text)
+    return match.group(1) if match else None
+
+
+def acceptance_items(body):
+    """Checklist items under the section, or None when the section is absent.
+
+    An empty list means the section exists but holds no checklist item, which
+    is distinct from a missing section.
+    """
+    section = acceptance_section(body)
+    if section is None:
+        return None
+    items = []
+    for line in section.splitlines():
+        match = CHECKLIST_RE.match(line)
+        if match:
+            items.append(Acceptance(match.group("mark").lower() == "x", match.group("text").strip()))
+    return items
+
+
+def criterion_problem(text):
+    """(code, detail) for an empty, placeholder, or vague criterion, else None."""
+    text = (text or "").strip()
+    if not text:
+        return ("empty", "is empty")
+    if PLACEHOLDER_RE.match(text):
+        return ("placeholder", "is a placeholder: %r" % one_line(text))
+    match = VAGUE_RE.search(text)
+    if match:
+        return ("vague", "contains vague word %r: %r" % (match.group(0), one_line(text)))
+    return None
+
+
+def acceptance_findings(issue):
+    """Every acceptance problem in one feature issue as a Finding."""
+    path = "#%d" % issue["number"]
+    items = acceptance_items(issue.get("body"))
+    if items is None:
+        return [Finding("acceptance-missing", "error", "no '## Acceptance criteria' section", path)]
+    if not items:
+        return [Finding("acceptance-empty", "error", "'## Acceptance criteria' has no checklist items", path)]
+    findings = []
+    for index, item in enumerate(items, start=1):
+        problem = criterion_problem(item.text)
+        if problem:
+            code, detail = problem
+            findings.append(
+                Finding("acceptance-%s" % code, "error", "item %d %s" % (index, detail), path)
+            )
+    unchecked = sum(not item.checked for item in items)
+    if unchecked and lifecycle_of(issue) == "done":
+        findings.append(
+            Finding(
+                "acceptance-unchecked",
+                "error",
+                "%d of %d criteria unchecked on a done feature" % (unchecked, len(items)),
+                path,
+            )
+        )
+    return findings
+
+
+def open_acceptance_issues(repo):
+    """Open features the acceptance gate owns; a canceled issue is not one."""
+    issues = GH.list_issues(repo, state="open", limit=500)
+    return [
+        issue
+        for issue in issues
+        if "type:feature" in labels_of(issue) and lifecycle_of(issue) != "canceled"
+    ]
+
+
+def approval_comment(issue):
+    # Exact match only: review text can quote an approval, and a substring match
+    # would let it re-point the approved hash.
+    for comment in reversed(issue.get("comments") or []):
+        body = (comment.get("body") or "").strip()
+        match = HASH_RE.fullmatch(body)
+        if match:
+            return match.group(1), comment
+    return None, None
+
+
+def approval_state(issue):
+    """needs-reapproval beats approved; a missing hash is not approval."""
+    current = design_hash(issue.get("body"))
+    approved, comment = approval_comment(issue)
+    labels = labels_of(issue)
+    if current is None:
+        return Approval("missing", current, approved, comment, "no '## Design' section")
+    if "status:needs-reapproval" in labels:
+        return Approval("stale", current, approved, comment, "status:needs-reapproval")
+    if "status:approved" not in labels:
+        return Approval("missing", current, approved, comment, "no status:approved label")
+    if approved is None:
+        return Approval("missing", current, approved, comment, "approved without a sha256 comment")
+    if approved != current:
+        return Approval("stale", current, approved, comment, "design changed since approval")
+    return Approval("approved", current, approved, comment, "")
+
+
+def comment_author(comment):
+    if not comment:
+        return "-"
+    return (comment.get("author") or {}).get("login") or "-"
+
+
+def comment_date(comment):
+    if not comment:
+        return "-"
+    return comment.get("createdAt") or "-"
+
+
+def feature_issues(repo, all_states=False):
+    issues = GH.list_issues(
+        repo, state="all" if all_states else "open", limit=500
+    )
+    features = []
+    for issue in issues:
+        if "type:feature" not in labels_of(issue):
+            continue
+        # Label writes can lag the index ~15s; decide client-side instead of
+        # trusting a server-side --label filter.
+        if not all_states and (
+            issue.get("state") == "CLOSED" or lifecycle_of(issue) in TERMINAL
+        ):
+            continue
+        features.append(issue)
+    return features
+
+
+def _ranking_block(text, start_only=False):
+    """The body of a `yaml ranking` fence, or None when there is no such block."""
+    if not text:
+        return None
+    if start_only:
+        stripped = text.lstrip()
+        offset = len(text) - len(stripped)
+        match = RANKING_FENCE_RE.match(stripped)
+    else:
+        offset = 0
+        match = RANKING_FENCE_RE.search(text)
+    if match is None:
+        return None
+    fence = match.group("fence")
+    closing = re.compile(
+        r"[ \t]*%s{%d,}[ \t]*$" % (re.escape(fence[0]), len(fence)), re.M
+    )
+    start = match.end() + offset
+    end = closing.search(text, start)
+    if end is None:
+        return None
+    return text[start : end.start()]
+
+
+def _ranking_values(content):
+    """Parse the flat YAML subset the ranking block permits."""
+    data = {}
+    key = None
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("- ") and key is not None:
+            data.setdefault(key, []).append(line[2:].strip())
+            continue
+        name, separator, value = line.partition(":")
+        if not separator:
+            continue
+        key = name.strip().lower()
+        data[key] = value.strip() if value.strip() else []
+    return data
+
+
+def _ranking_int(value, low, high, default):
+    if isinstance(value, list):
+        return default
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return number if low <= number <= high else default
+
+
+def _ranking_choice(value, choices, default):
+    if isinstance(value, list):
+        return default
+    choice = str(value).strip().lower()
+    return choice if choice in choices else default
+
+
+def _ranking_effort(value, default):
+    if isinstance(value, list):
+        return default
+    choice = str(value).strip().upper()
+    return choice if choice in RANKING_EFFORTS else default
+
+
+def _ranking_bool(value, default):
+    if isinstance(value, list):
+        return default
+    text = str(value).strip().lower()
+    if text in ("true", "yes", "1"):
+        return True
+    if text in ("false", "no", "0"):
+        return False
+    return default
+
+
+def _ranking_numbers(value):
+    if isinstance(value, list):
+        items = value
+    elif isinstance(value, str) and value.startswith("[") and value.endswith("]"):
+        items = value[1:-1].split(",") if value[1:-1].strip() else []
+    else:
+        return ()
+    numbers = []
+    for item in items:
+        try:
+            number = int(str(item).strip())
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            numbers.append(number)
+    return tuple(numbers)
+
+
+def _ranking_from_block(content, source):
+    data = _ranking_values(content)
+    return Ranking(
+        _ranking_int(data.get("impact"), 1, 5, RANKING_DEFAULTS["impact"]),
+        _ranking_int(data.get("risk"), 1, 5, RANKING_DEFAULTS["risk"]),
+        _ranking_effort(data.get("effort"), RANKING_DEFAULTS["effort"]),
+        _ranking_choice(data.get("theme"), RANKING_THEMES, RANKING_DEFAULTS["theme"]),
+        _ranking_choice(data.get("timing"), RANKING_TIMINGS, RANKING_DEFAULTS["timing"]),
+        _ranking_numbers(data.get("unblocks")),
+        _ranking_numbers(data.get("after")),
+        _ranking_bool(data.get("hold"), RANKING_DEFAULTS["hold"]),
+        source,
+    )
+
+
+def ranking_of(issue):
+    """Read metadata from the body, else the latest comment that starts with one."""
+    content = _ranking_block(issue.get("body") or "")
+    if content is not None:
+        return _ranking_from_block(content, "body")
+    for comment in reversed(node_list(issue.get("comments"))):
+        content = _ranking_block(comment.get("body") or "", start_only=True)
+        if content is not None:
+            return _ranking_from_block(content, "comment")
+    return Ranking(
+        RANKING_DEFAULTS["impact"],
+        RANKING_DEFAULTS["risk"],
+        RANKING_DEFAULTS["effort"],
+        RANKING_DEFAULTS["theme"],
+        RANKING_DEFAULTS["timing"],
+        RANKING_DEFAULTS["unblocks"],
+        RANKING_DEFAULTS["after"],
+        RANKING_DEFAULTS["hold"],
+        None,
+    )
+
+
+def ranking_score(ranking):
+    return (
+        2 * ranking.impact + ranking.risk + 3 * len(ranking.unblocks)
+    ) / EFFORT_WEIGHT[ranking.effort]
+
+
+def ranking_reason(ranking):
+    parts = []
+    if ranking.hold:
+        parts.append("hold")
+    if ranking.unblocks:
+        parts.append("blocks %d" % len(ranking.unblocks))
+    parts.append(ranking.timing)
+    return ", ".join(parts)
+
+
+def rank_features(features, open_numbers):
+    """The ready features in ranking order; a feature is ready when every
+    `after` number is closed. Hold rows sort after every non-hold row."""
+    rows = []
+    for feature in features:
+        ranking = ranking_of(feature)
+        if any(number in open_numbers for number in ranking.after):
+            continue
+        rows.append(
+            RankRow(feature, ranking, ranking_score(ranking), ranking_reason(ranking))
+        )
+    rows.sort(
+        key=lambda row: (
+            1 if row.ranking.hold else 0,
+            0 if row.ranking.theme == "tooling" else 1,
+            RANKING_LANES[row.ranking.timing],
+            -row.score,
+            1 if row.ranking.timing == "human" else 0,
+            int(row.feature["number"]),
+        )
+    )
+    return rows
+
+
+def open_number_set(issues):
+    return {
+        int(issue["number"])
+        for issue in issues
+        if issue.get("state") == "OPEN" and lifecycle_of(issue) not in TERMINAL
+    }
+
+
+def resolve_number(repo, ref):
+    if ref is None:
+        raise CliError("a feature number or title is required")
+    if str(ref).isdigit():
+        return int(ref)
+    needle = str(ref).lower()
+    matches = [
+        feature
+        for feature in feature_issues(repo, all_states=True)
+        if needle in (feature.get("title") or "").lower()
+    ]
+    if not matches:
+        raise CliError("no feature matches %r" % ref)
+    if len(matches) > 1:
+        listing = ", ".join("#%d %s" % (feature["number"], feature["title"]) for feature in matches)
+        raise CliError("%r is ambiguous: %s" % (ref, listing))
+    return matches[0]["number"]
+
+
+def resolve_feature(repo, ref):
+    return fetch_issue(repo, resolve_number(repo, ref))
+
+
+def open_blockers(task):
+    return [node for node in node_list(task.get("blockedBy")) if node.get("state") == "OPEN"]
+
+
+def blocker_path(repo, start, goal):
+    """Issue numbers along blocked-by edges from `start` to `goal`, or None."""
+    stack = [(start, [start])]
+    seen = set()
+    while stack:
+        number, path = stack.pop()
+        if number == goal:
+            return path
+        if number in seen:
+            continue
+        seen.add(number)
+        for node in node_list(fetch_issue(repo, number, TASK_FIELDS).get("blockedBy")):
+            stack.append((node["number"], path + [node["number"]]))
+    return None
+
+
+def task_state(task):
+    if task.get("state") == "CLOSED":
+        return "closed"
+    if open_blockers(task):
+        return "blocked"
+    status = lifecycle_of(task)
+    return "ready" if status == "todo" else status or "open"
+
+
+def sub_tasks(repo, feature):
+    nodes = node_list(feature.get("subIssues"))
+    if all("blockedBy" in node for node in nodes):
+        return nodes
+    return [fetch_issue(repo, node["number"], TASK_FIELDS) for node in nodes]
+
+
+def owning_feature(repo, number):
+    """The feature whose sub-issues include `number`."""
+    for feature in feature_issues(repo, all_states=True):
+        for node in node_list(feature.get("subIssues")):
+            if int(node["number"]) == int(number):
+                return feature
+    raise CliError(
+        "#%d is not a task of any feature in %s; sdlc task edit takes a task"
+        % (int(number), repo)
+    )
+
+
+def task_counts(tasks):
+    open_count = ready = blocked = 0
+    for task in tasks:
+        state = task_state(task)
+        open_count += task.get("state") != "CLOSED"
+        ready += state == "ready"
+        blocked += state == "blocked"
+    return open_count, ready, blocked
+
+
+def fzf(rows, header, preview=None, extra=()):
+    """Pick one `value<TAB>label` row with fzf. Returns the value, or "".
+
+    Only stdout is captured: fzf paints its interface on the terminal itself.
+    An abort (130) is the user quitting; any other failure is surfaced so a
+    rejected binding or an fzf without a required option is not a silent no-op.
+    """
+    if not shutil.which("fzf"):
+        raise CliError("sdlc needs fzf on PATH")
+    argv = ["fzf", "--delimiter", "\t", "--with-nth", "2..", "--header", header]
+    if preview:
+        argv += ["--preview", preview]
+    argv += list(extra)
+    proc = subprocess.run(
+        argv,
+        input="\n".join(rows) + "\n",
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode == 130:
+        return ""
+    if proc.returncode != 0:
+        raise CliError("fzf exited %d" % proc.returncode)
+    if not proc.stdout.strip():
+        return ""
+    return proc.stdout.splitlines()[0].split("\t")[0]
+
+
+def summary(feature):
+    return (
+        feature["number"],
+        one_line(feature.get("title") or ""),
+        display_status(feature),
+        repo_names(feature),
+    )
+
+
+def path_row(issue):
+    number, title, status, repo = summary(issue)
+    return "\t".join([str(number), title, status, clean(repo or "-")])
+
+
+
+
+def parse_revdiff_annotations(text):
+    """Parse revdiff's `## file:line (type)` records into anchored notes."""
+    notes = []
+    current = None
+    for raw in (text or "").split("\n"):
+        note_match = REVDIFF_NOTE_RE.match(raw)
+        file_match = None if note_match else REVDIFF_FILE_RE.match(raw)
+        if note_match or file_match:
+            parsed = note_match or file_match
+            current = {
+                "file": parsed.group("file"),
+                "start": int(note_match.group("start")) if note_match else None,
+                "end": int(note_match.group("end")) if note_match and note_match.group("end") else None,
+                "lines": [],
+            }
+            notes.append(current)
+        elif current is not None:
+            # revdiff prefixes body lines that would look like a record header.
+            escaped = raw.startswith(" ") and raw[1:].lstrip(" ").startswith("## ")
+            current["lines"].append(raw[1:] if escaped else raw)
+    for note in notes:
+        lines = note["lines"]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        note["text"] = "\n".join(line.rstrip() for line in lines).strip()
+    return [
+        ReviewNote(note["file"], note["start"], note["end"], note["text"])
+        for note in notes
+    ]
+
+
+def review_quote(note, body_lines, limit=20):
+    """Quote the reviewed body lines; anchors are advisory, the quote is exact."""
+    if not note.start:
+        return None
+    start = max(note.start, 1)
+    end = min(note.end or start, len(body_lines))
+    if start > end:
+        return None
+    picked = body_lines[start - 1 : end][:limit]
+    quoted = "\n".join("> " + clean(line) for line in picked)
+    if end - start + 1 > limit:
+        quoted += "\n> …"
+    return quoted
+
+
+def review_marker(feature_number, note, body_lines=None):
+    # Hash the quoted text, not the temp path: stable across line shifts, re-posted when the text changes.
+    quote = review_quote(note, body_lines) if body_lines is not None else None
+    digest = hashlib.sha256(
+        ("%s\n%s" % (note.text.strip(), quote or "")).encode("utf-8")
+    ).hexdigest()[:12]
+    return "<!-- sdlc-review:n%d:%s -->" % (feature_number, digest)
+
+
+def render_review(feature_number, title, body, notes, markers=()):
+    body_lines = body.split("\n")
+    kept = []
+    seen = set(markers)
+    for note in notes:
+        marker = review_marker(feature_number, note, body_lines)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        kept.append((note, marker))
+    if not kept:
+        return ""
+    digest = design_hash(body)
+    header = "## Review — #%d %s (design sha256:%s)" % (
+        feature_number,
+        one_line(title),
+        digest[:12] if digest else "none",
+    )
+    blocks = []
+    for note, marker in kept:
+        if note.start and note.end and note.end != note.start:
+            location = "lines %d–%d" % (note.start, note.end)
+        elif note.start:
+            location = "line %d" % note.start
+        else:
+            location = "file"
+        block = [marker, "### %s" % location]
+        quote = review_quote(note, body_lines)
+        if quote:
+            block += ["", quote]
+        block += ["", clean(note.text)]
+        blocks.append("\n".join(block))
+    return "\n\n".join([header] + blocks) + "\n"
+
+
+
+
+def confirm(prompt):
+    sys.stderr.write("%s? [y/N] " % prompt)
+    sys.stderr.flush()
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def cmd_rank(args):
+    repo = registry_repo()
+    issues = GH.list_issues(repo, state="all", limit=500)
+    features = [
+        feature
+        for feature in issues
+        if "type:feature" in labels_of(feature)
+        and feature.get("state") == "OPEN"
+        and lifecycle_of(feature) not in TERMINAL
+    ]
+    if args.theme:
+        features = [
+            feature for feature in features if ranking_of(feature).theme == args.theme
+        ]
+    rows = rank_features(features, open_number_set(issues))
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "number": row.feature["number"],
+                        "title": one_line(row.feature.get("title") or ""),
+                        "theme": row.ranking.theme,
+                        "timing": row.ranking.timing,
+                        "impact": row.ranking.impact,
+                        "risk": row.ranking.risk,
+                        "effort": row.ranking.effort,
+                        "unblocks": list(row.ranking.unblocks),
+                        "after": list(row.ranking.after),
+                        "hold": row.ranking.hold,
+                        "score": row.score,
+                        "reason": row.reason,
+                        "source": row.ranking.source,
+                    }
+                    for row in rows
+                ],
+                indent=2,
+            )
+        )
+        return
+    for row in rows:
+        print(
+            "#%d score=%.2f theme=%s timing=%s effort=%s reason=%s  %s"
+            % (
+                row.feature["number"],
+                row.score,
+                row.ranking.theme,
+                row.ranking.timing,
+                row.ranking.effort,
+                row.reason,
+                one_line(row.feature.get("title") or ""),
+            )
+        )
+
+
+def cmd_list(args):
+    repo = args.repo or registry_repo()
+    features = feature_issues(repo, all_states=args.all)
+    if args.format == "path":
+        for feature in features:
+            print(path_row(feature))
+        return
+    if args.format == "json":
+        rows = []
+        for feature in features:
+            number, title, status, repo = summary(feature)
+            rows.append(
+                {
+                    "number": number,
+                    "title": title,
+                    "status": status,
+                    "repo": repo,
+                    "state": feature.get("state"),
+                    "approval": approval_state(feature).state,
+                    "url": feature.get("url"),
+                }
+            )
+        print(json.dumps(rows, indent=2))
+        return
+    for feature in features:
+        labels = labels_of(feature)
+        status = display_status(feature)
+        if "status:needs-reapproval" in labels:
+            status += "+needs-reapproval"
+        elif "status:approved" in labels:
+            status += "+approved"
+        print(
+            "#%d [%s] %s %s"
+            % (
+                feature["number"],
+                status,
+                repo_names(feature) or "-",
+                one_line(feature.get("title") or ""),
+            )
+        )
+
+
+def cmd_show(args):
+    repo = registry_repo()
+    feature = resolve_feature(repo, args.feature)
+    print(clean(feature.get("body") or ""))
+    print("\n--- comments ---")
+    comments = feature.get("comments") or []
+    if not comments:
+        print("(no comments)")
+    for comment in comments:
+        print(
+            "\n[%s @ %s]\n%s"
+            % (
+                clean(comment_author(comment)),
+                clean(comment_date(comment)),
+                clean((comment.get("body") or "").strip()),
+            )
+        )
+
+
+def status_lines(feature, tasks):
+    approval = approval_state(feature)
+    open_count, ready_count, blocked_count = task_counts(tasks)
+    lines = [
+        "#%d %s" % (feature["number"], one_line(feature.get("title") or "")),
+        "state=%s labels=%s" % (
+            feature.get("state"),
+            one_line(",".join(sorted(labels_of(feature)))),
+        ),
+        "design_sha256=%s" % (approval.design or "-"),
+        "approved_sha256=%s" % (approval.approved or "-"),
+        "approved_by=%s" % clean(comment_author(approval.comment)),
+        "approved_at=%s" % clean(comment_date(approval.comment)),
+        "approval=%s" % approval.state,
+    ]
+    if approval.state == "stale":
+        lines.append(
+            "WARN: design no longer matches the approval; re-approval required (%s)"
+            % clean(approval.reason)
+        )
+    elif approval.state == "missing":
+        lines.append("WARN: no recorded approval (%s)" % clean(approval.reason))
+    lines.append("tasks: open=%d ready=%d blocked=%d" % (open_count, ready_count, blocked_count))
+    for task in tasks:
+        blockers = open_blockers(task)
+        suffix = " blocked_by=%s" % [node["number"] for node in blockers] if blockers else ""
+        lines.append("  #%d [%s] %s%s" % (
+            task["number"], task_state(task), one_line(task.get("title") or ""), suffix))
+    return lines
+
+
+def cmd_status(args):
+    repo = registry_repo()
+    feature = GH.feature_graph(repo, resolve_number(repo, args.feature))
+    tasks = sub_tasks(repo, feature)
+    print("\n".join(status_lines(feature, tasks)))
+
+
+def next_feature(repo, ref):
+    if ref is not None:
+        return resolve_feature(repo, ref)
+    features = feature_issues(repo, all_states=False)
+    if not features:
+        raise CliError("no active features in %s" % repo)
+    return fetch_issue(repo, features[0]["number"])
+
+
+def next_number(repo, features):
+    """First ranked feature when any metadata exists, else today's first feature."""
+    if not any(ranking_of(feature).source for feature in features):
+        return features[0]["number"]
+    issues = GH.list_issues(repo, state="all", limit=500)
+    rows = rank_features(features, open_number_set(issues))
+    if not rows:
+        raise CliError("no ready features in %s: every feature has an open after blocker" % repo)
+    return rows[0].feature["number"]
+
+
+def cmd_next(args):
+    repo = registry_repo()
+    if args.feature is not None:
+        number = resolve_number(repo, args.feature)
+    else:
+        features = feature_issues(repo, all_states=False)
+        if not features:
+            raise CliError("no active features in %s" % repo)
+        number = next_number(repo, features)
+    feature = GH.feature_graph(repo, number)
+    approval = approval_state(feature)
+    if approval.state == "stale":
+        raise CliError(
+            "#%d design changed since approval (now sha256:%s, approved %s); "
+            "re-approval required: sdlc approve %d"
+            % (
+                feature["number"],
+                (approval.design or "-")[:12],
+                (approval.approved or "missing")[:12],
+                feature["number"],
+            )
+        )
+    if approval.state != "approved":
+        raise CliError(
+            "#%d is not approved (%s); ask the human, then run "
+            "'sdlc approve %d'" % (feature["number"], approval.reason, feature["number"])
+        )
+    tasks = sub_tasks(repo, feature)
+    ready = [task for task in tasks if task_state(task) == "ready"]
+    if ready:
+        task = ready[0]
+        print("#%d %s  (feature #%d)" % (task["number"], one_line(task.get("title") or ""), feature["number"]))
+        return
+    open_tasks = [task for task in tasks if task.get("state") != "CLOSED"]
+    blocked = [
+        "  #%d is blocked by %s"
+        % (task["number"], ", ".join("#%d" % node["number"] for node in open_blockers(task)))
+        for task in open_tasks
+        if open_blockers(task)
+    ]
+    if blocked:
+        raise CliError("no ready tasks for #%d\n%s" % (feature["number"], "\n".join(blocked)))
+    if not open_tasks:
+        raise CliError("no ready tasks for #%d: no open tasks" % feature["number"])
+    raise CliError("no ready tasks for #%d: no task is status:todo" % feature["number"])
+
+
+def cmd_approve(args):
+    if not args.yes and not sys.stdin.isatty():
+        raise CliError("approve requires a TTY; pass --yes for a non-interactive approval")
+    repo = registry_repo()
+    feature = next_feature(repo, args.feature)
+    if "type:feature" not in labels_of(feature):
+        raise CliError("#%d is not a feature (missing type:feature); refusing to approve" % feature["number"])
+    if feature.get("state") != "OPEN":
+        raise CliError("#%d is %s; only open issues can be approved" % (feature["number"], feature.get("state")))
+    digest = design_hash(feature.get("body"))
+    if digest is None:
+        raise CliError("#%d has no '## Design' section; refusing to approve" % feature["number"])
+    prompt = "approve #%d %r design sha256:%s" % (
+        feature["number"], one_line(feature.get("title") or ""), digest
+    )
+    if not args.yes and not confirm(prompt):
+        raise CliError("not approved")
+    remove = ["status:needs-reapproval"] if "status:needs-reapproval" in labels_of(feature) else []
+    backend = GH
+    backend.edit_labels(repo, feature["number"], add=["status:approved"], remove=remove)
+    backend.comment(repo, feature["number"], body="Approved design sha256:%s" % digest)
+    print("approved #%d sha256:%s" % (feature["number"], digest))
+
+
+def parse_created_url(output):
+    # `gh issue create` has no --json; the printed URL is the only handle.
+    match = re.search(r"https?://\S+/issues/(\d+)", output)
+    if match is None:
+        raise CliError("could not parse the issue URL from gh output: %r" % output.strip())
+    return int(match.group(1)), match.group(0)
+
+
+def cmd_new(args):
+    name = split_repo(args.repo, "--repo")[1]
+    title = args.title or args.slug.replace("-", " ")
+    criteria = [text.strip() for text in (args.criterion or [])]
+    if not criteria:
+        raise CliError("sdlc new needs at least one --criterion")
+    for index, text in enumerate(criteria, start=1):
+        problem = criterion_problem(text)
+        if problem:
+            code, detail = problem
+            raise CliError("criterion %d %s" % (index, detail))
+    body = "## Design\n\nPending.\n\n## Plan\n\n- [ ] T1: Scope the design\n\n"
+    body += "## Acceptance criteria\n\n"
+    body += "".join("- [ ] %s\n" % text for text in criteria)
+    output = GH.create_issue(
+        registry_repo(),
+        title,
+        body,
+        labels=["type:feature", "repo:%s" % name, "status:todo"],
+    )
+    number, url = parse_created_url(output)
+    print("#%d %s" % (number, url))
+
+
+def task_number_map(repo, feature):
+    """Map T-labels to issue numbers from the plan body and sub-issue titles."""
+    mapping = {}
+    for line in (feature.get("body") or "").splitlines():
+        match = re.match(r"\s*-\s*\[[ xX]\]\s*(T\d+[A-Za-z]?)\b.*?#(\d+)", line)
+        if match:
+            mapping[match.group(1).upper()] = int(match.group(2))
+    for node in node_list(feature.get("subIssues")):
+        title = node.get("title")
+        if not title:
+            title = fetch_issue(repo, node["number"], NODE_FIELDS).get("title") or ""
+        match = re.match(r"\s*(T\d+[A-Za-z]?)\b", title)
+        label = match.group(1).upper() if match else None
+        if label and label not in mapping:
+            mapping[label] = node["number"]
+    return mapping
+
+
+def resolve_needs(repo, feature, needs):
+    tokens = [token.strip() for token in (needs or "").split(",") if token.strip()]
+    if not tokens:
+        return []
+    numbers = []
+    mapping = None
+    for token in tokens:
+        direct = re.fullmatch(r"#?(\d+)", token)
+        if direct:
+            numbers.append(int(direct.group(1)))
+            continue
+        label = re.fullmatch(r"[Tt](\d+[A-Za-z]?)", token)
+        if label:
+            if mapping is None:
+                mapping = task_number_map(repo, feature)
+            key = ("T%s" % label.group(1)).upper()
+            if key in mapping:
+                numbers.append(mapping[key])
+                continue
+        raise CliError("cannot resolve --needs token %r for #%d" % (token, feature["number"]))
+    return numbers
+
+
+def cmd_task_add(args):
+    repo = registry_repo()
+    feature = resolve_feature(repo, args.feature)
+    blocked = resolve_needs(repo, feature, args.needs)
+    output = GH.create_issue(
+        repo,
+        args.title,
+        "Part of #%d." % feature["number"],
+        labels=["status:todo"],
+        parent=feature["number"],
+        blocked_by=blocked,
+    )
+    number, url = parse_created_url(output)
+    print("#%d %s" % (number, url))
+
+
+def cmd_task_edit(args):
+    repo = registry_repo()
+    if not str(args.issue).isdigit():
+        raise CliError("task edit takes an issue number, got %r" % args.issue)
+    number = int(args.issue)
+    if args.needs is None and args.title is None:
+        raise CliError("task edit needs --needs or --title")
+    feature = owning_feature(repo, number)
+    task = fetch_issue(repo, number, TASK_FIELDS)
+    current = [node["number"] for node in node_list(task.get("blockedBy"))]
+    desired = current if args.needs is None else resolve_needs(repo, feature, args.needs)
+    for blocker in desired:
+        if blocker == number:
+            raise CliError("refusing a cycle: #%d cannot be blocked by itself" % number)
+    add = [blocker for blocker in desired if blocker not in current]
+    remove = [blocker for blocker in current if blocker not in desired]
+    for blocker in add:
+        # An edge is a cycle when the task is already reachable from the blocker.
+        path = blocker_path(repo, blocker, number)
+        if path is not None:
+            raise CliError(
+                "refusing a cycle: #%d already depends on #%d (%s)"
+                % (blocker, number, " -> ".join("#%d" % step for step in path))
+            )
+    GH.edit_task(
+        repo, number, title=args.title, add_blocked_by=add, remove_blocked_by=remove
+    )
+    changes = ["blocked_by=%s" % desired]
+    if args.title is not None:
+        changes.insert(0, "title=%s" % one_line(args.title))
+    print("#%d %s" % (number, " ".join(changes)))
+
+
+TASK_TRANSITIONS = {
+    "start": ("status:in-progress", ("status:todo",)),
+    "done": ("status:done", ("status:todo", "status:in-progress")),
+    "cancel": ("status:canceled", ("status:done", "status:todo", "status:in-progress")),
+}
+
+
+def set_status(repo, number, add, remove, close, kind):
+    issue = fetch_issue(repo, number, NODE_FIELDS)
+    labels = labels_of(issue)
+    if issue.get("state") != "OPEN":
+        raise CliError(
+            "#%d is %s; only open issues can be acted on" % (number, issue.get("state"))
+        )
+    is_feature = "type:feature" in labels
+    has_status = any(name.startswith("status:") for name in labels)
+    if kind == "feature" and not is_feature:
+        raise CliError("#%d is not a feature (no type:feature label)" % number)
+    if kind == "task" and (is_feature or not has_status):
+        raise CliError(
+            "#%d is not a task (needs a status:* label and no type:feature)" % number
+        )
+    GH.edit_labels(
+        repo, number, add=[add], remove=[name for name in remove if name in labels]
+    )
+    if close:
+        GH.close_issue(repo, number)
+
+
+def cmd_task_transition(action):
+    def run(args):
+        repo = registry_repo()
+        if not str(args.issue).isdigit():
+            raise CliError("task %s takes an issue number, got %r" % (action, args.issue))
+        add, remove = TASK_TRANSITIONS[action]
+        set_status(
+            repo, int(args.issue), add, remove, close=action in ("done", "cancel"), kind="task"
+        )
+        print("#%s %s" % (args.issue, add))
+
+    return run
+
+
+def cmd_feature_transition(terminal):
+    def run(args):
+        repo = registry_repo()
+        if terminal == "done":
+            feature = GH.feature_graph(repo, resolve_number(repo, args.feature))
+            open_tasks = [task for task in sub_tasks(repo, feature) if task.get("state") != "CLOSED"]
+            if open_tasks:
+                raise CliError(
+                    "refusing to complete #%d: %d open task(s): %s"
+                    % (
+                        feature["number"],
+                        len(open_tasks),
+                        ", ".join("#%d" % task["number"] for task in open_tasks),
+                    )
+                )
+        else:
+            feature = resolve_feature(repo, args.feature)
+        add = "status:%s" % terminal
+        remove = tuple("status:%s" % name for name in ("todo", "in-progress", "done", "canceled") if name != terminal)
+        set_status(repo, feature["number"], add, remove, close=True, kind="feature")
+        print("#%d %s" % (feature["number"], add))
+
+    return run
+
+
+def cmd_review(args):
+    repo = registry_repo()
+    feature = resolve_feature(repo, args.feature)
+    body = feature.get("body") or ""
+    name = "issue-%d.md" % feature["number"]
+    env = {key: value for key, value in os.environ.items() if key != "REVDIFF_OUTPUT"}
+    try:
+        proc = subprocess.run(
+            ["revdiff", "--stdin", "--stdin-name", name, "--no-tree", "--wrap"],
+            input=body,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+    except FileNotFoundError:
+        raise CliError("revdiff not found on PATH")
+    if proc.returncode not in (0, 10):
+        raise CliError("revdiff exited %d" % proc.returncode)
+
+    notes = parse_revdiff_annotations(proc.stdout)
+    anchored = sorted({note.file for note in notes if note.file != name})
+    if anchored:
+        raise CliError(
+            "revdiff anchored to %s, not %s: the body parsed as a diff"
+            % (", ".join(anchored), name)
+        )
+    if not notes:
+        print("no review notes (annotate in revdiff, then quit with q)")
+        return
+    existing = "\n".join(
+        clean(comment.get("body") or "") for comment in feature.get("comments") or []
+    )
+    comment = render_review(
+        feature["number"],
+        feature.get("title") or "",
+        body,
+        notes,
+        set(REVIEW_MARKER_RE.findall(existing)),
+    )
+    if not comment:
+        print("no new review notes")
+        return
+    if args.dry_run:
+        print(comment, end="")
+        return
+    url = GH.comment(repo, feature["number"], body=comment, body_file=True)
+    print("posted review notes to #%d %s" % (feature["number"], url.strip()))
+    print("tell the agent: read #%d" % feature["number"])
+
+
+def cmd_comment(args):
+    repo = registry_repo()
+    feature = resolve_feature(repo, args.feature)
+    GH.comment(repo, feature["number"], editor=True)
+
+
+# --- file registry ------------------------------------------------------------
+
+
+def _terminal_view(graph, width):
+    """Draw the diagram through mermaid-ascii; fall back to text when it cannot fit."""
+    import sdlc_render
+
+    source = sdlc_render.to_mermaid(graph, style=False)
+    if shutil.which("mermaid-ascii"):
+        try:
+            done = subprocess.run(
+                ["mermaid-ascii", "-f", "-", "--max-width", str(width)],
+                input=source,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            done = None
+        if done is not None and done.returncode == 0 and "could not fit" not in done.stderr:
+            return done.stdout.rstrip("\n")
+    return sdlc_render.to_ascii(graph, width=width)
+
+
+def cmd_graph(args):
+    """Render the file registry; the renderer is optional, so import it here."""
+    import sdlc_graph
+
+    try:
+        import sdlc_render
+    except ImportError as exc:
+        raise CliError("sdlc graph needs sdlc_render: %s" % exc)
+    graph = sdlc_graph.view(sdlc_graph.load(args.dir), args.what)
+    if args.format == "ascii":
+        print(sdlc_render.to_ascii(graph, width=args.width))
+    elif args.format == "terminal":
+        print(_terminal_view(graph, args.width or 80))
+    else:
+        print(sdlc_render.to_mermaid(graph, style=not args.no_style))
+
+
+def cmd_check(args):
+    if args.features or args.repo:
+        repo = args.repo or registry_repo()
+        features = open_acceptance_issues(repo)
+        findings = [item for feature in features for item in acceptance_findings(feature)]
+        _report_acceptance(findings, features, repo)
+        return
+    import sdlc_graph
+
+    graph = sdlc_graph.load(args.dir, args.repos_root)
+    _report(sdlc_graph.check(graph, args.dir, args.repos_root), graph, args.dir)
+
+
+def _report_acceptance(findings, features, repo):
+    for finding in findings:
+        print("%s  %s  %s: %s" % (finding.level, finding.code, finding.path, one_line(finding.message)))
+    errors = sum(finding.level == "error" for finding in findings)
+    if errors:
+        raise CliError("%d error(s), %d finding(s) in %s" % (errors, len(findings), repo))
+    print("ok: %d feature(s)" % len(features))
+
+
+def cmd_drift(args):
+    """The evidence gate: `check`'s findings, with an unresolvable repo an error."""
+    import sdlc_graph
+
+    if not args.repos_root:
+        raise CliError("--repos-root must not be empty")
+    graph = sdlc_graph.load(args.dir, args.repos_root)
+    _report(sdlc_graph.drift(graph, args.dir, args.repos_root), graph, args.dir)
+
+
+def _report(findings, graph, root):
+    """One line per finding, then the verdict; any error fails the gate."""
+    for finding in findings:
+        print("%s  %s  %s: %s" % (finding.level, finding.code, finding.path, one_line(finding.message)))
+    errors = sum(finding.level == "error" for finding in findings)
+    if errors:
+        raise CliError("%d error(s), %d finding(s) in %s" % (errors, len(findings), root))
+    print("ok: %d nodes, %d edges" % (len(graph.nodes), len(graph.edges)))
+
+
+# --- persistent fzf dashboard -------------------------------------------------
+
+
+def tui_snapshot(repo):
+    owner, name = split_repo(repo)
+    payload = gh_json(
+        "api", "graphql",
+        "-F", "owner=%s" % owner,
+        "-F", "name=%s" % name,
+        "-f", "query=%s" % TUI_SNAPSHOT_QUERY,
+        error="gh api graphql returned an unexpected payload",
+    )
+    features = [
+        feature for feature in normalize_snapshot(payload)
+        if feature.get("state") != "CLOSED" and lifecycle_of(feature) not in TERMINAL
+    ]
+    for feature in features:
+        # Only the approval hash is used; keep review bodies out of /tmp.
+        feature["comments"] = [
+            comment for comment in feature["comments"]
+            if HASH_RE.search(comment.get("body") or "")
+        ]
+    return features
+
+
+def parse_tui_mode(text):
+    view, separator, raw = (text or "").strip().partition(":")
+    if view == "tasks" and separator and raw.isascii() and raw.isdigit():
+        return TuiMode("tasks", int(raw))
+    return TuiMode("features", None)
+
+
+def format_tui_mode(mode):
+    return "features" if mode.view == "features" else "tasks:%d" % mode.feature
+
+
+def tui_write(state, name, text):
+    """Atomic and owner-only: helpers read these files while fzf reloads."""
+    target = os.path.join(state, name)
+    temporary = "%s.tmp.%d" % (target, os.getpid())
+    descriptor = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, target)
+
+
+def tui_read(state, name):
+    with open(os.path.join(state, name)) as handle:
+        return handle.read()
+
+
+def tui_read_or(state, name, default=""):
+    try:
+        return tui_read(state, name)
+    except OSError:
+        return default
+
+
+def tui_load(state):
+    try:
+        return json.loads(tui_read(state, "snap.json"))
+    except (OSError, ValueError):
+        return []
+
+
+def tui_lookup(features, number):
+    """(owning feature, task) for a row number; task is None for a feature row."""
+    try:
+        number = int(number)
+    except (TypeError, ValueError):
+        return None, None
+    for feature in features:
+        if int(feature["number"]) == number:
+            return feature, None
+        for task in node_list(feature.get("subIssues")):
+            if int(task["number"]) == number:
+                return feature, task
+    return None, None
+
+
+def tui_feature_row(feature):
+    tasks = node_list(feature.get("subIssues"))
+    open_count, ready, blocked = task_counts(tasks)
+    mark = TUI_APPROVAL_MARK.get(approval_state(feature).state, "?")
+    return "%d\t#%d [%s %s] %d/%d open · %d ready · %d blocked  %s" % (
+        feature["number"], feature["number"], display_status(feature), mark,
+        open_count, len(tasks), ready, blocked, one_line(feature.get("title") or ""),
+    )
+
+
+def tui_task_row(task):
+    blockers = open_blockers(task)
+    suffix = "  <- %s" % ",".join("#%d" % node["number"] for node in blockers) if blockers else ""
+    return "%d\t#%d [%s] %s%s" % (
+        task["number"], task["number"], task_state(task),
+        one_line(task.get("title") or ""), suffix,
+    )
+
+
+def tui_rows(state):
+    features = tui_load(state)
+    mode = parse_tui_mode(tui_read_or(state, "mode"))
+    if mode.view == "features":
+        return [tui_feature_row(feature) for feature in features]
+    feature, _ = tui_lookup(features, mode.feature)
+    if feature is None:
+        return []
+    return [tui_task_row(task) for task in node_list(feature.get("subIssues"))]
+
+
+def tui_write_list(state):
+    rows = tui_rows(state)
+    tui_write(state, "list", "\n".join(rows) + ("\n" if rows else ""))
+    return rows
+
+
+def tui_header(state):
+    error = one_line(tui_read_or(state, "error").strip())
+    prefix = "! %s\n" % error if error else ""
+    mode = parse_tui_mode(tui_read_or(state, "mode"))
+    keys = " ".join(
+        "%s:%s" % (binding.key, binding.label)
+        for binding in TUI_BINDINGS if binding.scope in (mode.view, "both"))
+    if mode.view == "features":
+        return prefix + "sdlc features · enter:open esc:quit ctrl-r:refresh\n" + keys
+    feature, _ = tui_lookup(tui_load(state), mode.feature)
+    title = one_line(feature.get("title") or "") if feature else "(feature left the registry)"
+    return prefix + "#%d %s · esc:back ctrl-r:refresh\n%s" % (mode.feature, title, keys)
+
+
+def tui_task_preview(feature, task):
+    labels = ",".join(sorted(clean(name) for name in labels_of(task))) or "-"
+    lines = [
+        "#%d [%s] %s" % (task["number"], task_state(task),
+                         one_line(task.get("title") or "")),
+        "state=%s labels=%s" % (clean(task.get("state") or ""), labels),
+    ]
+    blockers = open_blockers(task)
+    if blockers:
+        lines.append("blocked_by=%s" % ", ".join("#%d" % node["number"] for node in blockers))
+    lines.append("feature: #%d %s" % (feature["number"], one_line(feature.get("title") or "")))
+    return "\n".join(lines)
+
+
+def tui_feature_preview(feature):
+    tasks = node_list(feature.get("subIssues"))
+    lines = status_lines(feature, tasks)
+    design = design_section(feature.get("body") or "")
+    if design:
+        body = design.splitlines()
+        lines += ["", "── design ──"]
+        lines += [clean(line) for line in body[:TUI_DESIGN_LINES]]
+        if len(body) > TUI_DESIGN_LINES:
+            lines.append("… %d more lines; open the body for the rest"
+                         % (len(body) - TUI_DESIGN_LINES))
+    return "\n".join(lines)
+
+
+def tui_preview(state, number):
+    feature, task = tui_lookup(tui_load(state), number)
+    if feature is None:
+        return "(not in the current snapshot; ctrl-r to refresh)"
+    return tui_feature_preview(feature) if task is None else tui_task_preview(feature, task)
+
+
+def tui_command(*args):
+    return " ".join(shlex.quote(part) for part in
+                    (sys.executable, os.path.abspath(__file__), "_tui") + args)
+
+
+def tui_reload(state):
+    return "reload(cat %s)+transform-header(%s)" % (
+        shlex.quote(os.path.join(state, "list")), tui_command("header"))
+
+
+def tui_bindings(state):
+    reload = tui_reload(state)
+    bindings = [
+        "enter:execute-silent(%s {1})+%s+pos(1)" % (tui_command("key", "enter"), reload),
+        "esc:transform(%s)" % tui_command("escape"),
+        "ctrl-r:execute-silent(%s)+%s" % (tui_command("key", "refresh"), reload),
+    ]
+    for binding in TUI_BINDINGS:
+        if binding.action == "open":
+            bindings.append("%s:execute(%s {1})" % (
+                binding.key, tui_command("key", binding.action)))
+        else:
+            bindings.append("%s:execute(%s {1})+%s" % (
+                binding.key, tui_command("key", binding.action), reload))
+    return bindings
+
+
+def tui_escape(state):
+    if parse_tui_mode(tui_read_or(state, "mode")).view == "features":
+        return "abort"
+    return "execute-silent(%s)+%s" % (tui_command("key", "back"), tui_reload(state))
+
+
+def tui_refresh(state):
+    try:
+        tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
+    except CliError as exc:
+        tui_write(state, "error", one_line(str(exc)))
+        return False
+    tui_write(state, "error", "")
+    return True
+
+
+def tui_capture(*argv):
+    """Run a CLI verb in-process, capturing both streams."""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        returncode = main(list(argv))
+    return returncode, out.getvalue(), err.getvalue()
+
+
+def tui_run(state, *argv, interactive=False):
+    """Run a mutating verb; keep its error in the header and refresh on success."""
+    if interactive:
+        returncode = main(list(argv))
+        error = "" if returncode == 0 else "action failed; see the message above"
+    else:
+        returncode, _, error = tui_capture(*argv)
+        error = one_line(error)
+    if returncode != 0:
+        tui_write(state, "error", error or "action failed")
+        return returncode
+    if not tui_refresh(state):
+        return 1
+    tui_write_list(state)
+    return 0
+
+
+def tui_title(state, number):
+    _, item = tui_lookup(tui_load(state), number)
+    title = one_line((item or {}).get("title") or "")
+    return " %r" % title if title else ""
+
+
+def pager(text):
+    command = shlex.split(os.environ.get("PAGER", "less")) or ["less"]
+    if os.path.basename(command[0]) == "less" and "-R" not in command:
+        command.append("-R")
+    try:
+        subprocess.run(command, input=text, text=True)
+    except FileNotFoundError:
+        print(text)
+
+
+def open_issue(state, number):
+    feature, task = tui_lookup(tui_load(state), number)
+    url = (task or feature or {}).get("url") or ""
+    if not url:
+        raise CliError("#%d is not in the current snapshot; ctrl-r to refresh" % number)
+    expected = "https://github.com/%s/issues/" % registry_repo()
+    if not url.startswith(expected):
+        raise CliError("refusing to open %r (expected %s...)" % (url, expected))
+    command = ["open", url] if sys.platform == "darwin" else ["xdg-open", url]
+    try:
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise CliError("%s is not on PATH" % command[0])
+
+
+def tui_key(state, action, value=None):
+    mode = parse_tui_mode(tui_read_or(state, "mode"))
+    if action == "back":
+        tui_write(state, "mode", format_tui_mode(TuiMode("features", None)))
+        tui_write_list(state)
+        return 0
+    if action == "refresh":
+        if tui_refresh(state):
+            tui_write_list(state)
+            return 0
+        return 1
+    if action == "enter":
+        feature, task = tui_lookup(tui_load(state), value)
+        if mode.view == "features" and feature is not None and task is None:
+            tui_write(state, "mode",
+                      format_tui_mode(TuiMode("tasks", int(feature["number"]))))
+            tui_write_list(state)
+        return 0
+
+    binding = next((entry for entry in TUI_BINDINGS if entry.action == action), None)
+    if binding is None:
+        raise CliError("unknown tui action: %s" % action)
+    if binding.scope not in ("both", mode.view):
+        tui_write(state, "error",
+                  "%s is only available in the %s view" % (action, binding.scope))
+        return 1
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise CliError("expected an issue number, got %r" % value)
+
+    if action == "show":
+        if mode.view == "tasks":
+            pager(tui_preview(state, number))
+            return 0
+        returncode, text, error = tui_capture("show", str(number))
+        if returncode != 0:
+            tui_write(state, "error", one_line(error))
+            return returncode
+        pager(text)
+        return 0
+    if action == "open":
+        open_issue(state, number)
+        return 0
+    if action == "next":
+        returncode, text, error = tui_capture("next", str(number))
+        if returncode != 0:
+            tui_write(state, "error", one_line(error))
+            return returncode
+        pager(text)
+        return 0
+    if action == "review":
+        return tui_run(state, "review", str(number), interactive=True)
+    if action == "approve":
+        # cmd_approve re-reads the body, shows the live hash and title, and
+        # enforces the TTY gate; the TUI must not bypass that with --yes.
+        return tui_run(state, "approve", str(number), interactive=True)
+    if action in ("complete", "cancel"):
+        if not confirm("%s feature #%d%s" % (action, number, tui_title(state, number))):
+            return 0
+        return tui_run(state, action, str(number))
+    if action == "start":
+        return tui_run(state, "task", "start", str(number))
+    if action == "finish":
+        if not confirm("finish task #%d%s" % (number, tui_title(state, number))):
+            return 0
+        return tui_run(state, "task", "done", str(number))
+    if action == "abandon":
+        if not confirm("cancel task #%d%s" % (number, tui_title(state, number))):
+            return 0
+        return tui_run(state, "task", "cancel", str(number))
+    raise CliError("unknown tui action: %s" % action)
+
+
+def tui_state_from_env():
+    state = os.environ.get("SDLC_TUI_STATE")
+    if not state:
+        raise CliError("SDLC_TUI_STATE is not set; run `sdlc tui`")
+    return state
+
+
+def cmd_tui(args):
+    if args.repo:
+        os.environ["SDLC_REPO"] = args.repo
+    provided = os.environ.get("SDLC_TUI_STATE")
+    if provided:
+        if not os.path.isdir(provided) or os.path.islink(provided):
+            raise CliError("SDLC_TUI_STATE must be an existing directory")
+        info = os.stat(provided)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise CliError("SDLC_TUI_STATE must be an owner-only directory")
+        state = provided
+    else:
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        base = runtime if runtime and os.path.isdir(runtime) else None
+        state = tempfile.mkdtemp(prefix="sdlc-tui-", dir=base)
+    os.environ["SDLC_TUI_STATE"] = state
+    try:
+        tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
+        tui_write(state, "error", "")
+        tui_write(state, "mode", format_tui_mode(TuiMode("features", None)))
+        rows = tui_write_list(state)
+        extra = list(TUI_FZF_FLAGS)
+        for binding in tui_bindings(state):
+            extra += ["--bind", binding]
+        fzf(rows, tui_header(state),
+            preview="%s {1}" % tui_command("preview"), extra=extra)
+    finally:
+        if not provided:
+            shutil.rmtree(state, ignore_errors=True)
+            os.environ.pop("SDLC_TUI_STATE", None)
+
+
+def tui_callback(argv):
+    if not argv:
+        raise CliError("_tui needs a callback")
+    kind, rest = argv[0], argv[1:]
+    state = tui_state_from_env()
+    if kind == "key" and rest:
+        return tui_key(state, rest[0], rest[1] if len(rest) > 1 else None)
+    if kind == "preview" and len(rest) == 1:
+        print(tui_preview(state, rest[0]))
+        return 0
+    if kind == "header" and not rest:
+        print(tui_header(state))
+        return 0
+    if kind == "escape" and not rest:
+        print(tui_escape(state))
+        return 0
+    raise CliError("unknown _tui callback: %s" % " ".join(argv))
+
+
+def feature_arg(parser, required=True, help_text="issue number or title substring"):
+    parser.add_argument("feature", nargs=None if required else "?", help=help_text)
+
+
+def registry_dir_arg(parser):
+    parser.add_argument(
+        "--dir",
+        default=DEFAULT_REGISTRY_DIR,
+        help="registry root (default %(default)s)",
+    )
+
+
+def repos_root_arg(parser, required=False):
+    parser.add_argument(
+        "--repos-root",
+        required=required,
+        metavar="DIR",
+        help="resolve evidence in other repos under DIR, e.g. ~/src",
+    )
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="ai-sdlc",
+        description="Stateless SDLC control plane over GitHub Issues (registry: $SDLC_REPO).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("list", help="list features")
+    p.add_argument("--all", action="store_true", help="include closed, done, and canceled")
+    p.add_argument("--repo", help="registry repo (default $SDLC_REPO)")
+    p.add_argument("--format", choices=("human", "path", "json"), default="human")
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("show", help="print a feature body and comments")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("status", help="approval and task state of a feature")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("next", help="print the next ready task")
+    feature_arg(p, required=False)
+    p.set_defaults(fn=cmd_next)
+
+    p = sub.add_parser("rank", help="rank active features by metadata")
+    p.add_argument("--json", action="store_true", help="emit JSON rows")
+    p.add_argument("--theme", choices=RANKING_THEMES, help="only this theme")
+    p.set_defaults(fn=cmd_rank)
+
+    p = sub.add_parser("approve", help="record human approval of the design")
+    feature_arg(p, required=False)
+    p.add_argument("--yes", action="store_true", help="skip the TTY confirmation")
+    p.set_defaults(fn=cmd_approve)
+
+    p = sub.add_parser("new", help="create a feature issue")
+    p.add_argument("slug")
+    p.add_argument("--repo", required=True, help="code repo the feature belongs to")
+    p.add_argument("--title")
+    p.add_argument(
+        "--criterion",
+        action="append",
+        metavar="TEXT",
+        help="observable acceptance criterion; repeat for each (at least one)",
+    )
+    p.set_defaults(fn=cmd_new)
+
+    task = sub.add_parser("task", help="manage task sub-issues")
+    task_sub = task.add_subparsers(dest="task_command", required=True)
+    p = task_sub.add_parser("add", help="create a task sub-issue")
+    feature_arg(p, help_text="feature issue number or title substring")
+    p.add_argument("title")
+    p.add_argument("--needs", help="comma-separated T-labels or issue numbers")
+    p.set_defaults(fn=cmd_task_add)
+    p = task_sub.add_parser("edit", help="replace a task's blockers or title")
+    p.add_argument("issue")
+    p.add_argument("--needs", help="comma-separated T-labels or issue numbers; replaces the edges")
+    p.add_argument("--title")
+    p.set_defaults(fn=cmd_task_edit)
+    for action, help_text in (
+        ("start", "mark a task in progress"),
+        ("done", "mark a task done and close it"),
+        ("cancel", "cancel a task and close it"),
+    ):
+        p = task_sub.add_parser(action, help=help_text)
+        p.add_argument("issue")
+        p.set_defaults(fn=cmd_task_transition(action))
+
+    p = sub.add_parser("complete", help="close a feature as done")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_feature_transition("done"))
+
+    p = sub.add_parser("cancel", help="close a feature as canceled")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_feature_transition("canceled"))
+
+    p = sub.add_parser("tui", help="open the persistent fzf dashboard")
+    p.add_argument("--repo", help="registry repo (default $SDLC_REPO)")
+    p.set_defaults(fn=cmd_tui)
+
+    p = sub.add_parser("review", help="review a feature body in revdiff and post the notes")
+    feature_arg(p)
+    p.add_argument("--dry-run", action="store_true", help="print the comment instead of posting")
+    p.set_defaults(fn=cmd_review)
+
+    p = sub.add_parser("comment", help="comment on a feature in $EDITOR")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_comment)
+
+    p = sub.add_parser("graph", help="render the file registry")
+    registry_dir_arg(p)
+    p.add_argument("--format", choices=("mermaid", "ascii", "terminal"), default="mermaid")
+    p.add_argument("--what", choices=("all", "work", "decisions"), default="all",
+                   help="render the whole graph, the work alone, or the decisions alone")
+    p.add_argument("--width", type=int, default=0, help="bound the view to N columns")
+    # Terminal renderers treat `class` lines as nodes; drop them for a clean picture.
+    p.add_argument("--no-style", action="store_true", help="omit classDef/class lines")
+    p.set_defaults(fn=cmd_graph)
+
+    p = sub.add_parser("check", help="report findings in the file registry")
+    registry_dir_arg(p)
+    repos_root_arg(p)
+    p.add_argument(
+        "--features",
+        action="store_true",
+        help="check open GitHub features for acceptance criteria instead",
+    )
+    p.add_argument("--repo", help="registry repo for --features (default $SDLC_REPO)")
+    p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("drift", help="report decision evidence that drifted from the code")
+    registry_dir_arg(p)
+    repos_root_arg(p, required=True)
+    p.set_defaults(fn=cmd_drift)
+
+    return parser
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        # The fzf callback protocol stays out of argparse so --help never
+        # advertises an interface only fzf's bindings call.
+        if argv[:1] == ["_tui"]:
+            return tui_callback(argv[1:])
+        else:
+            args = build_parser().parse_args(argv or ["--help"])
+            args.fn(args)
+    except CliError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

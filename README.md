@@ -1,0 +1,103 @@
+# ai-sdlc
+
+A stateless SDLC control plane over GitHub Issues, a file-registry graph
+checker, and the generic agent phase skills. The CLI keeps no local state.
+
+A **feature** is an issue labeled `type:feature`; its **tasks** are sub-issues
+linked with blocked-by edges; **approval** is the `status:approved` label plus a
+comment holding the canonical design hash. Point the CLI at any GitHub
+repository with `$SDLC_REPO` or `--repo`; this project stores nothing itself.
+
+## Install
+
+`sdlc_issues.py` is stdlib-only Python 3.11+.
+
+```sh
+uv tool install .      # or: pipx install .
+ai-sdlc --help
+```
+
+Run from a checkout without installing:
+
+```sh
+python3 sdlc_issues.py --help
+```
+
+## Usage
+
+```text
+ai-sdlc list [--all] [--repo OWNER/REPO] [--format human|path|json]
+ai-sdlc show FEATURE                   # body + comment thread
+ai-sdlc status FEATURE                 # design hash, approval, task counts
+ai-sdlc next [FEATURE]                 # next ready task, or the blocker
+ai-sdlc rank [--json] [--theme T]      # ready features in ranking order
+ai-sdlc approve FEATURE [--yes]        # human gate: label + hash comment
+ai-sdlc new SLUG --repo OWNER/REPO --criterion TEXT [--criterion TEXT ...]
+ai-sdlc task add FEATURE TITLE [--needs T1,T2|10,12]
+ai-sdlc task edit ISSUE [--needs T1,T2|10,12] [--title TITLE]
+ai-sdlc task start|done|cancel ISSUE
+ai-sdlc complete|cancel FEATURE
+ai-sdlc tui                            # persistent fzf dashboard over open features
+ai-sdlc review FEATURE [--dry-run]     # revdiff review -> issue comment
+ai-sdlc comment FEATURE                # comment in $EDITOR
+ai-sdlc check [--features] [--repo OWNER/REPO]  # file registry or feature criteria
+ai-sdlc graph [--dir DIR] [--format mermaid|ascii|terminal]
+ai-sdlc drift --repos-root DIR [--dir DIR]
+```
+
+`SDLC_REPO` must name the repository that holds the issues, or pass `--repo`.
+`ai-sdlc new` refuses to create a feature without at least one `--criterion`.
+The body carries a `## Acceptance criteria` checklist; each item is one
+observable statement, and empty, placeholder (`TBD`, `Pending`), or vague
+(`better`, `robust`, `improve`, `reasonable`, `as needed`) items are rejected.
+`ai-sdlc check --features` applies the same rule to every open feature and also
+fails a done feature whose criteria are still unchecked.
+
+## Interactive dashboard (`ai-sdlc tui`)
+
+`ai-sdlc tui` opens one fzf session over a single GraphQL snapshot. Features sit
+at the bottom with the detail preview above: approval state and hashes, every
+task's state, and ready/blocked counts. `enter` opens a feature's tasks, `esc`
+returns, and `ctrl-r` re-reads the registry. The session keeps no state after
+it exits, and agents keep using the non-interactive commands.
+
+| Key | Action |
+| --- | --- |
+| `enter` / `esc` | open a feature's tasks / back (or quit) |
+| `ctrl-r` | re-snapshot and reload |
+| `alt-s` | `show` (paged body; task detail in the task view) |
+| `alt-n` | `next` (next ready task) |
+| `alt-a` | `approve` (live-hash prompt, TTY only) |
+| `alt-c` | `complete` (confirms; refuses open tasks) |
+| `alt-x` | `cancel` (confirms) |
+| `alt-v` | `review` (revdiff -> comment) |
+| `alt-t` | `task start` |
+| `alt-e` | `task done` (confirms; closes it) |
+| `alt-g` | `task cancel` (confirms) |
+| `alt-o` | open the issue in a browser |
+
+The dashboard needs a recent fzf (0.75 verified) for `--id-nth`, `--track`,
+`transform`, and `transform-header`.
+
+## File registry
+
+`ai-sdlc graph`, `ai-sdlc check --dir DIR`, and `ai-sdlc drift` read a
+directory of Markdown records with TOML frontmatter (`+++` fences): features,
+tasks, invariants, decisions, and evidence pins. `load` is hermetic unless
+`--repos-root` points at a tree of sibling checkouts; `drift` is the strict
+gate where an unresolvable cross-repo pin is an error.
+
+The default registry directory is `registry/`; pass `--dir` to point anywhere.
+
+## Skills
+
+`skills/` holds the generic agent phase skills: `research`,
+`design-brainstorm`, `grill-me`, `review`, `test-driven-development`,
+`resolve-pr`, and `agents-run`. Repository-specific lifecycle overlays stay
+with the repository that owns them.
+
+## Tests
+
+```sh
+cd tests && python3 -m unittest discover -s .
+```
