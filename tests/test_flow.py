@@ -148,6 +148,16 @@ class Fixture:
                          (FEATURE % {"lands": lands}).replace(
                              'status = "active"', 'status = "%s"' % status))
 
+    def write_task(self, slug="one", status=None, blocked=None):
+        lines = ["+++", 'id = "task:%s"' % slug, 'title = "Task"',
+                 'feature = "feature:fast"']
+        if status is not None:
+            lines.append('status = "%s"' % status)
+        if blocked is not None:
+            lines.append("blocked_by = %s" % blocked)
+        lines.extend(["+++", "", "Task.", ""])
+        self.write_state("features/fast/tasks/%s.md" % slug, "\n".join(lines))
+
     def commit(self, repo, text, message="change"):
         with open(os.path.join(repo, "app.py"), "w") as handle:
             handle.write(text)
@@ -463,6 +473,60 @@ Delta.
         codes = self.f.codes()
         self.assertIn("feature-done-unlanded", codes)
         self.assertNotIn("feature-prunable", codes)
+
+    # tasks
+
+    def test_unknown_task_status_is_an_error(self):
+        self.f.write_task(status="blocked")
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found if item.code == "bad-status"],
+                         [path])
+
+    def test_blocked_by_must_be_a_list(self):
+        self.f.write_task(status="todo", blocked='"task:two"')
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found
+                          if item.code == "bad-frontmatter"], [path])
+
+    def test_blocked_by_entries_must_be_strings(self):
+        self.f.write_task(status="todo", blocked='["task:two", 7]')
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found
+                          if item.code == "bad-frontmatter"], [path])
+
+    def test_blocked_by_must_name_an_existing_task(self):
+        self.f.write_task(status="todo", blocked='["task:ghost"]')
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found
+                          if item.code == "dangling-ref"], [path])
+
+    def test_task_blocker_cycle_is_reported_once(self):
+        self.f.write_task("a", status="todo", blocked='["task:b"]')
+        self.f.write_task("b", status="todo", blocked='["task:a"]')
+        found = self.f.dream()
+        cycles = [item for item in found if item.code == "blocker-cycle"]
+        self.assertEqual(len(cycles), 1)
+        self.assertIn("task:a -> task:b -> task:a", cycles[0].message)
+        self.assertEqual(cycles[0].path,
+                         os.path.join(self.f.state, "features/fast/tasks/a.md"))
+
+    def test_task_blocking_itself_is_a_cycle(self):
+        self.f.write_task("a", status="todo", blocked='["task:a"]')
+        found = self.f.dream()
+        cycles = [item for item in found if item.code == "blocker-cycle"]
+        self.assertEqual(len(cycles), 1)
+        self.assertIn("task:a -> task:a", cycles[0].message)
+        self.assertEqual(cycles[0].path,
+                         os.path.join(self.f.state, "features/fast/tasks/a.md"))
+
+    def test_task_with_a_resolvable_blocker_reports_nothing(self):
+        self.f.write_task("one", status="todo", blocked='["task:two"]')
+        self.f.write_task("two", status="done")
+        self.assertEqual(self.f.codes(), [])
 
     # stamping
 

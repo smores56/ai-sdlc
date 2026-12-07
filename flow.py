@@ -29,6 +29,7 @@ CHECK_KINDS = ("grep", "file", "cmd", "judgement")
 EXPECTS = ("present", "absent")
 DECISION_STATUSES = ("proposed", "accepted")
 FEATURE_STATUSES = ("proposed", "active", "review", "done", "abandoned")
+TASK_STATUSES = ("proposed", "todo", "active", "done", "abandoned")
 DESIGN_STATES = ("draft", "current", "retired")
 IDEA_STATUSES = ("open", "spiking", "parked", "answered")
 IDEA_NEXT = ("research", "spike", "prototype", "design")
@@ -280,6 +281,44 @@ def dangling(nodes, found, node, kind, field, code, level="error"):
         if ref not in nodes:
             found.append(Finding(code, level, "%s names missing %s" % (node.id, ref),
                                  node.path, node.id))
+
+
+def blocker_cycles(nodes):
+    """Distinct cycles among task blocked_by edges, each as ids in order."""
+    edges = {}
+    for nid, node in nodes.items():
+        if node.kind != "task":
+            continue
+        blocked = node.data.get("blocked_by")
+        if not isinstance(blocked, list):
+            continue
+        edges[nid] = [ref for ref in blocked if isinstance(ref, str)
+                      and ref in nodes and nodes[ref].kind == "task"]
+    cycles, seen, state, stack = [], set(), {}, []
+
+    def canonical(cycle):
+        pivot = min(range(len(cycle)), key=lambda index: cycle[index])
+        return tuple(cycle[pivot:] + cycle[:pivot])
+
+    def visit(nid):
+        state[nid] = 1
+        stack.append(nid)
+        for ref in edges.get(nid, ()):
+            if state.get(ref) == 1:
+                cycle = stack[stack.index(ref):]
+                key = canonical(cycle)
+                if key not in seen:
+                    seen.add(key)
+                    cycles.append(cycle)
+            elif state.get(ref, 0) == 0:
+                visit(ref)
+        stack.pop()
+        state[nid] = 2
+
+    for nid in sorted(edges):
+        if state.get(nid, 0) == 0:
+            visit(nid)
+    return cycles
 
 
 def pins(root, nodes, found, node, field="principles"):
@@ -535,6 +574,29 @@ def structural(root, cfg, nodes):
                                      node.path, node.id))
         if node.kind == "task":
             dangling(nodes, found, node, "feature", "feature", "dangling-ref")
+            status = node.data.get("status")
+            if status is not None and status not in TASK_STATUSES:
+                found.append(Finding("bad-status", "error", "unknown task status %r"
+                                     % status, node.path, node.id))
+            blocked = node.data.get("blocked_by")
+            if blocked is not None:
+                if not (isinstance(blocked, list) and all(
+                        isinstance(ref, str) and ref for ref in blocked)):
+                    found.append(Finding("bad-frontmatter", "error",
+                                         "blocked_by must be a list of strings",
+                                         node.path, node.id))
+                else:
+                    dangling(nodes, found, node, "task", "blocked_by", "dangling-ref")
+                    for ref in blocked:
+                        if not ref.startswith("task:"):
+                            found.append(Finding("dangling-ref", "error",
+                                                 "%s names missing %s" % (node.id, ref),
+                                                 node.path, node.id))
+    for cycle in blocker_cycles(nodes):
+        head = nodes[cycle[0]]
+        found.append(Finding("blocker-cycle", "error",
+                             "blocked_by cycle: %s" % " -> ".join(cycle + [cycle[0]]),
+                             head.path, head.id))
     return found
 
 
