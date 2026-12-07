@@ -16,6 +16,7 @@ REQUIRED_SKILLS = {
     "review",
     "test-driven-development",
     "resolve-pr",
+    "sdlc",
 }
 
 REQUIRED_KEYS = ("name", "description")

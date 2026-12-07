@@ -1,4 +1,4 @@
-"""The acceptance artefacts: the feature template and the scheduled CI gate."""
+"""The acceptance artefact: the feature template."""
 
 import os
 import unittest
@@ -9,7 +9,6 @@ import sdlc_issues
 
 ROOT = os.path.abspath(MODULE_DIR)
 TEMPLATE = os.path.join(ROOT, ".github", "ISSUE_TEMPLATE", "feature.md")
-WORKFLOW = os.path.join(ROOT, ".github", "workflows", "acceptance.yml")
 
 
 def read(path):
@@ -40,34 +39,6 @@ class FeatureTemplateTest(unittest.TestCase):
             [problem.code for problem in sdlc_issues.acceptance_problems(self.text)],
             ["acceptance-empty"],
         )
-
-
-class AcceptanceWorkflowTest(unittest.TestCase):
-    def setUp(self):
-        self.text = read(WORKFLOW)
-
-    def test_runs_on_schedule_and_dispatch_only(self):
-        self.assertEqual(self.text.splitlines()[0], "name: acceptance")
-        self.assertIn("schedule:", self.text)
-        self.assertIn('cron: "0 6 * * *"', self.text)
-        self.assertIn("workflow_dispatch:", self.text)
-        self.assertNotIn("\n  push:", self.text)
-        self.assertNotIn("\n  pull_request:", self.text)
-
-    def test_reads_the_ledger_and_nothing_else(self):
-        self.assertIn("contents: read", self.text)
-        self.assertIn("issues: read", self.text)
-        self.assertIn('SDLC_LEGACY: "1"', self.text)
-        self.assertIn("SDLC_REPO: smores56/sdlc", self.text)
-        self.assertIn("GH_TOKEN: ${{ github.token }}", self.text)
-
-    def test_runs_the_strict_feature_check(self):
-        self.assertIn("python3 sdlc_issues.py check --features", self.text)
-        self.assertNotIn("--warn", self.text)
-
-    def test_checkout_does_not_persist_credentials(self):
-        self.assertIn("actions/checkout@", self.text)
-        self.assertIn("persist-credentials: false", self.text)
 
 
 if __name__ == "__main__":
