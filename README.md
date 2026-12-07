@@ -108,7 +108,8 @@ retires; a done feature must land claims in the design it targets; and a
 principle is content-addressed, so editing one drifts every projection that
 pinned it. `dream` adds the cross-time checks (scope drift since a verified
 commit, unlanded decisions, unlanded features, uncovered in-scope files) and
-names what the pass should prune.
+names what the pass should prune. The judgement half of the pass — what to
+delete, what to consolidate — is in `DREAMING.md`.
 
 ## Skills
 
