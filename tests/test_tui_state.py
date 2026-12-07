@@ -1,10 +1,12 @@
-"""The dashboard reads a state checkout read-only, and keeps the issue mode intact."""
+"""The dashboard reads a state checkout read-only and refreshes it in place."""
 
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from support import CLI, run_cli, write_script
@@ -224,8 +226,6 @@ class StateDashboardTest(unittest.TestCase):
         self.assertIn("enter:open", header)
         self.assertIn("esc:quit", header)
         self.assertIn("ctrl-r:refresh", header)
-        for binding in sdlc_issues.TUI_BINDINGS:
-            self.assertNotIn(binding.key, header)
 
         calls, _ = self.fzf_calls()
         self.assertEqual(len(calls), 1)
@@ -233,9 +233,7 @@ class StateDashboardTest(unittest.TestCase):
                  for index, value in enumerate(calls[0]) if value == "--bind"]
         self.assertEqual(sorted(item.split(":", 1)[0] for item in bound),
                          ["ctrl-r", "enter", "esc"])
-        for item in bound:
-            for binding in sdlc_issues.TUI_BINDINGS:
-                self.assertNotIn(binding.action, item)
+        self.assertTrue(any(arg.startswith("--listen=") for arg in calls[0]))
         self.assertFalse(os.path.exists(self.gh_log))
         self.assertEqual(self.tree_contents(), before)
 
@@ -326,14 +324,69 @@ class StateDashboardTest(unittest.TestCase):
         self.assertTrue(any("feature:alpha" in row for row in rows))
         self.assertFalse(os.path.exists(self.gh_log))
 
-    def test_issues_mode_without_a_state_tree_keeps_its_bindings(self):
+    def test_tui_start_never_spawns_gh(self):
+        self.start()
+        self.assertFalse(os.path.exists(self.gh_log))
+        _, rows = self.fzf_calls()
+        self.assertTrue(any("feature:alpha" in row for row in rows))
+
+    def test_tui_without_a_state_tree_errors_without_gh(self):
         empty = os.path.join(self.root, "empty")
         os.makedirs(empty)
         os.chmod(empty, 0o700)
-        bindings = sdlc_issues.tui_bindings(empty)
-        bound = " ".join(bindings)
-        for binding in sdlc_issues.TUI_BINDINGS:
-            self.assertIn("%s:" % binding.key, bound)
-            self.assertIn("_tui key %s {1}" % binding.action, bound)
-        self.assertIn("alt-a:execute(", bound)
-        self.assertIn("alt-s:execute(", bound)
+        result = subprocess.run(
+            [sys.executable, CLI, "tui"], cwd=empty, capture_output=True,
+            text=True, env=self.env(empty, tui_state=False),
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no state tree", result.stderr)
+        self.assertFalse(os.path.exists(self.gh_log))
+
+    def test_a_tick_republishes_edited_rows_without_a_restart(self):
+        self.start()
+        previous = sdlc_issues.tui_state_signature(self.tree)
+        feature(
+            self.tree, "alpha", "Alpha edited", "active",
+            targets=("design:one", "design:two"),
+            principles={"principle:files-are-the-record": "abc123"},
+            intent="Alpha intent line.", delta="Alpha delta line.",
+        )
+        scan, changed = sdlc_issues.tui_state_tick(self.tui, previous)
+        self.assertTrue(changed)
+        self.assertNotEqual(scan, previous)
+        self.assertIn("Alpha edited", self.state_text("list"))
+        self.assertFalse(os.path.exists(self.gh_log))
+
+    def test_watch_picks_up_an_edit_without_a_restart(self):
+        self.start()
+        old = sdlc_issues.TUI_WATCH_INTERVAL
+        sdlc_issues.TUI_WATCH_INTERVAL = 0.02
+        self.addCleanup(setattr, sdlc_issues, "TUI_WATCH_INTERVAL", old)
+        stop = threading.Event()
+        watcher = threading.Thread(
+            target=sdlc_issues.tui_state_watch, args=(self.tui, stop))
+        watcher.start()
+        try:
+            time.sleep(0.05)
+            feature(self.tree, "alpha", "Alpha watched", "active")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if "Alpha watched" in self.state_text("list"):
+                    break
+                time.sleep(0.02)
+            self.assertIn("Alpha watched", self.state_text("list"))
+        finally:
+            stop.set()
+            watcher.join(timeout=2)
+        self.assertFalse(os.path.exists(self.gh_log))
+
+    def test_tui_refuses_a_shared_state_dir(self):
+        os.chmod(self.tui, 0o755)
+        self.addCleanup(os.chmod, self.tui, 0o700)
+        result = self.run_cli("tui", "--state", self.tree)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("owner-only", result.stderr)
+
+    def test_help_does_not_advertise_the_callback_protocol(self):
+        self.assertNotIn("_tui", self.run_cli("--help").stdout)

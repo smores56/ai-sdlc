@@ -8,17 +8,17 @@ canonical design hash.
 
 import argparse
 import hashlib
-import io
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import namedtuple
-from contextlib import redirect_stderr, redirect_stdout
 
 import flow
 
@@ -141,32 +141,6 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
-# One round trip for the whole dashboard. At these limits the requested
-# nodes are ~415k, under GraphQL's 500k cap. The per-feature
-# FEATURE_GRAPH_QUERY remains the authority for status/next, so a task with
-# more than 20 blockers can read "ready" here and "blocked" there.
-TUI_SNAPSHOT_QUERY = """
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    issues(first: 100, states: [OPEN], labels: ["type:feature"],
-           orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title body state url
-        labels(first: 50) { nodes { name } }
-        comments(last: 100) { nodes { author { login } body createdAt } }
-        subIssues(first: 100) {
-          nodes {
-            number title state url
-            labels(first: 20) { nodes { name } }
-            blockedBy(first: 20) { nodes { number state title } }
-          }
-        }
-      }
-    }
-  }
-}
-"""
-
 REVDIFF_NOTE_RE = re.compile(
     r"^## (?P<file>.+?):(?P<start>\d+)(?:-(?P<end>\d+))? \((?P<type>\+|-| )\)$"
 )
@@ -186,28 +160,14 @@ Ranking = namedtuple(
 )
 RankRow = namedtuple("RankRow", "feature ranking score reason")
 TuiMode = namedtuple("TuiMode", "view feature")
-TuiBinding = namedtuple("TuiBinding", "key action label scope")
-TUI_APPROVAL_MARK = {"approved": "A", "unsealed": "U", "stale": "!", "missing": "-"}
-TUI_DESIGN_LINES = 40
+# Seconds between mtime scans of the state checkout. Small enough that an edit
+# lands on the next redraw, large enough that a tick is a handful of stats.
+TUI_WATCH_INTERVAL = 1.0
+TUI_SOCKET_NAME = "fzf.sock"
 TUI_FZF_FLAGS = (
     "--layout=default", "--border", "--info=inline",
     "--id-nth=1", "--track", "--prompt", "sdlc> ",
     "--preview-window", "up:60%,border-bottom,wrap",
-)
-# key, helper action, header label, where it applies. This table drives the
-# header and the fzf bindings; `tui_key` dispatches on the same action names
-# and enforces the scope, because fzf's bindings are fixed for the session.
-TUI_BINDINGS = (
-    TuiBinding("alt-s", "show", "show", "both"),
-    TuiBinding("alt-n", "next", "next", "features"),
-    TuiBinding("alt-a", "approve", "approve", "features"),
-    TuiBinding("alt-c", "complete", "complete", "features"),
-    TuiBinding("alt-x", "cancel", "cancel", "features"),
-    TuiBinding("alt-v", "review", "review", "features"),
-    TuiBinding("alt-o", "open", "open", "both"),
-    TuiBinding("alt-t", "start", "start", "tasks"),
-    TuiBinding("alt-e", "finish", "done", "tasks"),
-    TuiBinding("alt-g", "abandon", "cancel", "tasks"),
 )
 
 
@@ -412,16 +372,6 @@ def feature_graph_issue(payload, repo, number):
     if not issue:
         raise CliError("issue #%s not found in %s" % (number, repo))
     return normalize_feature_issue(issue)
-
-
-def normalize_snapshot(payload):
-    try:
-        repository = payload["data"]["repository"]
-    except (KeyError, TypeError):
-        raise CliError("gh api graphql returned an unexpected payload")
-    if not repository or "issues" not in repository:
-        raise CliError("gh api graphql returned an unexpected payload")
-    return [normalize_feature_issue(issue) for issue in node_list(repository.get("issues"))]
 
 
 def registry_repo():
@@ -1926,39 +1876,6 @@ def _report(findings, graph, root):
 # --- persistent fzf dashboard -------------------------------------------------
 
 
-def tui_snapshot(repo):
-    owner, name = split_repo(repo)
-    payload = gh_json(
-        "api", "graphql",
-        "-F", "owner=%s" % owner,
-        "-F", "name=%s" % name,
-        "-f", "query=%s" % TUI_SNAPSHOT_QUERY,
-        error="gh api graphql returned an unexpected payload",
-    )
-    features = [
-        feature for feature in normalize_snapshot(payload)
-        if feature.get("state") != "CLOSED" and lifecycle_of(feature) not in TERMINAL
-    ]
-    for feature in features:
-        # Only the approval hash is used; keep review bodies out of /tmp.
-        feature["comments"] = [
-            comment for comment in feature["comments"]
-            if HASH_RE.search(comment.get("body") or "")
-        ]
-    return features
-
-
-def parse_tui_mode(text):
-    view, separator, raw = (text or "").strip().partition(":")
-    if view == "tasks" and separator and raw.isascii() and raw.isdigit():
-        return TuiMode("tasks", int(raw))
-    return TuiMode("features", None)
-
-
-def format_tui_mode(mode):
-    return "features" if mode.view == "features" else "tasks:%d" % mode.feature
-
-
 def tui_write(state, name, text):
     """Atomic and owner-only: helpers read these files while fzf reloads."""
     target = os.path.join(state, name)
@@ -1982,28 +1899,6 @@ def tui_read_or(state, name, default=""):
         return tui_read(state, name)
     except OSError:
         return default
-
-
-def tui_load(state):
-    try:
-        return json.loads(tui_read(state, "snap.json"))
-    except (OSError, ValueError):
-        return []
-
-
-def tui_lookup(features, number):
-    """(owning feature, task) for a row number; task is None for a feature row."""
-    try:
-        number = int(number)
-    except (TypeError, ValueError):
-        return None, None
-    for feature in features:
-        if int(feature["number"]) == number:
-            return feature, None
-        for task in node_list(feature.get("subIssues")):
-            if int(task["number"]) == number:
-                return feature, task
-    return None, None
 
 
 # --- state-tree dashboard (read-only) ----------------------------------------
@@ -2219,6 +2114,61 @@ def tui_state_refresh(state):
     return True
 
 
+def tui_state_signature(root):
+    """Cheap identity of the state files: path, mtime, size; None if no tree."""
+    if not root or not flow.is_state_tree(root):
+        return None
+    signature = []
+    for _, path in flow.sources(root):
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        signature.append((path, info.st_mtime_ns, info.st_size))
+    return tuple(signature)
+
+
+def tui_state_tick(state, previous):
+    """One watch tick: rebuild only when a state file moved. Returns (scan, changed)."""
+    root = tui_state_load(state).get("root") or ""
+    signature = tui_state_signature(root)
+    if signature is None or signature == previous:
+        return previous, False
+    if not tui_state_refresh(state):
+        return previous, False
+    tui_write_list(state)
+    return signature, True
+
+
+def tui_state_notify(state):
+    """Tell the running fzf to reload; a missing or late socket is not fatal."""
+    action = tui_reload(state).encode()
+    request = (
+        b"POST / HTTP/1.1\r\nHost: localhost\r\n"
+        b"Content-Length: " + str(len(action)).encode() +
+        b"\r\nConnection: close\r\n\r\n" + action
+    )
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(0.5)
+            connection.connect(os.path.join(state, TUI_SOCKET_NAME))
+            connection.sendall(request)
+            connection.recv(1024)
+    except OSError:
+        return False
+    return True
+
+
+def tui_state_watch(state, stop, interval=None):
+    """Scan the state checkout until `stop`, reloading on every real change."""
+    interval = TUI_WATCH_INTERVAL if interval is None else interval
+    previous = tui_state_signature(tui_state_load(state).get("root") or "")
+    while not stop.wait(interval):
+        previous, changed = tui_state_tick(state, previous)
+        if changed:
+            tui_state_notify(state)
+
+
 def tui_state_open(snapshot, task):
     root = snapshot.get("root") or ""
     path = task.get("path") or ""
@@ -2258,36 +2208,8 @@ def tui_state_key(state, action, value=None):
     raise CliError("state mode is read-only; unknown tui action: %s" % action)
 
 
-def tui_feature_row(feature):
-    tasks = node_list(feature.get("subIssues"))
-    open_count, ready, blocked = task_counts(tasks)
-    mark = TUI_APPROVAL_MARK.get(approval_state(feature).state, "?")
-    return "%d\t#%d [%s %s] %d/%d open · %d ready · %d blocked  %s" % (
-        feature["number"], feature["number"], display_status(feature), mark,
-        open_count, len(tasks), ready, blocked, one_line(feature.get("title") or ""),
-    )
-
-
-def tui_task_row(task):
-    blockers = open_blockers(task)
-    suffix = "  <- %s" % ",".join("#%d" % node["number"] for node in blockers) if blockers else ""
-    return "%d\t#%d [%s] %s%s" % (
-        task["number"], task["number"], task_state(task),
-        one_line(task.get("title") or ""), suffix,
-    )
-
-
 def tui_rows(state):
-    if tui_is_state(state):
-        return tui_state_rows(state)
-    features = tui_load(state)
-    mode = parse_tui_mode(tui_read_or(state, "mode"))
-    if mode.view == "features":
-        return [tui_feature_row(feature) for feature in features]
-    feature, _ = tui_lookup(features, mode.feature)
-    if feature is None:
-        return []
-    return [tui_task_row(task) for task in node_list(feature.get("subIssues"))]
+    return tui_state_rows(state)
 
 
 def tui_write_list(state):
@@ -2297,56 +2219,11 @@ def tui_write_list(state):
 
 
 def tui_header(state):
-    if tui_is_state(state):
-        return tui_state_header(state)
-    error = one_line(tui_read_or(state, "error").strip())
-    prefix = "! %s\n" % error if error else ""
-    mode = parse_tui_mode(tui_read_or(state, "mode"))
-    keys = " ".join(
-        "%s:%s" % (binding.key, binding.label)
-        for binding in TUI_BINDINGS if binding.scope in (mode.view, "both"))
-    if mode.view == "features":
-        return prefix + "sdlc features · enter:open esc:quit ctrl-r:refresh\n" + keys
-    feature, _ = tui_lookup(tui_load(state), mode.feature)
-    title = one_line(feature.get("title") or "") if feature else "(feature left the registry)"
-    return prefix + "#%d %s · esc:back ctrl-r:refresh\n%s" % (mode.feature, title, keys)
+    return tui_state_header(state)
 
 
-def tui_task_preview(feature, task):
-    labels = ",".join(sorted(clean(name) for name in labels_of(task))) or "-"
-    lines = [
-        "#%d [%s] %s" % (task["number"], task_state(task),
-                         one_line(task.get("title") or "")),
-        "state=%s labels=%s" % (clean(task.get("state") or ""), labels),
-    ]
-    blockers = open_blockers(task)
-    if blockers:
-        lines.append("blocked_by=%s" % ", ".join("#%d" % node["number"] for node in blockers))
-    lines.append("feature: #%d %s" % (feature["number"], one_line(feature.get("title") or "")))
-    return "\n".join(lines)
-
-
-def tui_feature_preview(feature):
-    tasks = node_list(feature.get("subIssues"))
-    lines = status_lines(feature, tasks)
-    design = design_section(feature.get("body") or "")
-    if design:
-        body = design.splitlines()
-        lines += ["", "── design ──"]
-        lines += [clean(line) for line in body[:TUI_DESIGN_LINES]]
-        if len(body) > TUI_DESIGN_LINES:
-            lines.append("… %d more lines; open the body for the rest"
-                         % (len(body) - TUI_DESIGN_LINES))
-    return "\n".join(lines)
-
-
-def tui_preview(state, number):
-    if tui_is_state(state):
-        return tui_state_preview(state, number)
-    feature, task = tui_lookup(tui_load(state), number)
-    if feature is None:
-        return "(not in the current snapshot; ctrl-r to refresh)"
-    return tui_feature_preview(feature) if task is None else tui_task_preview(feature, task)
+def tui_preview(state, key):
+    return tui_state_preview(state, key)
 
 
 def tui_command(*args):
@@ -2360,174 +2237,19 @@ def tui_reload(state):
 
 
 def tui_bindings(state):
-    if tui_is_state(state):
-        return tui_state_bindings(state)
-    reload = tui_reload(state)
-    bindings = [
-        "enter:execute-silent(%s {1})+%s+pos(1)" % (tui_command("key", "enter"), reload),
-        "esc:transform(%s)" % tui_command("escape"),
-        "ctrl-r:execute-silent(%s)+%s" % (tui_command("key", "refresh"), reload),
-    ]
-    for binding in TUI_BINDINGS:
-        if binding.action == "open":
-            bindings.append("%s:execute(%s {1})" % (
-                binding.key, tui_command("key", binding.action)))
-        else:
-            bindings.append("%s:execute(%s {1})+%s" % (
-                binding.key, tui_command("key", binding.action), reload))
-    return bindings
+    return tui_state_bindings(state)
 
 
 def tui_escape(state):
-    if tui_is_state(state):
-        return tui_state_escape(state)
-    if parse_tui_mode(tui_read_or(state, "mode")).view == "features":
-        return "abort"
-    return "execute-silent(%s)+%s" % (tui_command("key", "back"), tui_reload(state))
+    return tui_state_escape(state)
 
 
 def tui_refresh(state):
-    if tui_is_state(state):
-        return tui_state_refresh(state)
-    try:
-        tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
-    except CliError as exc:
-        tui_write(state, "error", one_line(str(exc)))
-        return False
-    tui_write(state, "error", "")
-    return True
-
-
-def tui_capture(*argv):
-    """Run a CLI verb in-process, capturing both streams."""
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        returncode = main(list(argv))
-    return returncode, out.getvalue(), err.getvalue()
-
-
-def tui_run(state, *argv, interactive=False):
-    """Run a mutating verb; keep its error in the header and refresh on success."""
-    if interactive:
-        returncode = main(list(argv))
-        error = "" if returncode == 0 else "action failed; see the message above"
-    else:
-        returncode, _, error = tui_capture(*argv)
-        error = one_line(error)
-    if returncode != 0:
-        tui_write(state, "error", error or "action failed")
-        return returncode
-    if not tui_refresh(state):
-        return 1
-    tui_write_list(state)
-    return 0
-
-
-def tui_title(state, number):
-    _, item = tui_lookup(tui_load(state), number)
-    title = one_line((item or {}).get("title") or "")
-    return " %r" % title if title else ""
-
-
-def pager(text):
-    command = shlex.split(os.environ.get("PAGER", "less")) or ["less"]
-    if os.path.basename(command[0]) == "less" and "-R" not in command:
-        command.append("-R")
-    try:
-        subprocess.run(command, input=text, text=True)
-    except FileNotFoundError:
-        print(text)
-
-
-def open_issue(state, number):
-    feature, task = tui_lookup(tui_load(state), number)
-    url = (task or feature or {}).get("url") or ""
-    if not url:
-        raise CliError("#%d is not in the current snapshot; ctrl-r to refresh" % number)
-    expected = "https://github.com/%s/issues/" % registry_repo()
-    if not url.startswith(expected):
-        raise CliError("refusing to open %r (expected %s...)" % (url, expected))
-    command = ["open", url] if sys.platform == "darwin" else ["xdg-open", url]
-    try:
-        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except FileNotFoundError:
-        raise CliError("%s is not on PATH" % command[0])
+    return tui_state_refresh(state)
 
 
 def tui_key(state, action, value=None):
-    if tui_is_state(state):
-        return tui_state_key(state, action, value)
-    mode = parse_tui_mode(tui_read_or(state, "mode"))
-    if action == "back":
-        tui_write(state, "mode", format_tui_mode(TuiMode("features", None)))
-        tui_write_list(state)
-        return 0
-    if action == "refresh":
-        if tui_refresh(state):
-            tui_write_list(state)
-            return 0
-        return 1
-    if action == "enter":
-        feature, task = tui_lookup(tui_load(state), value)
-        if mode.view == "features" and feature is not None and task is None:
-            tui_write(state, "mode",
-                      format_tui_mode(TuiMode("tasks", int(feature["number"]))))
-            tui_write_list(state)
-        return 0
-
-    binding = next((entry for entry in TUI_BINDINGS if entry.action == action), None)
-    if binding is None:
-        raise CliError("unknown tui action: %s" % action)
-    if binding.scope not in ("both", mode.view):
-        tui_write(state, "error",
-                  "%s is only available in the %s view" % (action, binding.scope))
-        return 1
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise CliError("expected an issue number, got %r" % value)
-
-    if action == "show":
-        if mode.view == "tasks":
-            pager(tui_preview(state, number))
-            return 0
-        returncode, text, error = tui_capture("show", str(number))
-        if returncode != 0:
-            tui_write(state, "error", one_line(error))
-            return returncode
-        pager(text)
-        return 0
-    if action == "open":
-        open_issue(state, number)
-        return 0
-    if action == "next":
-        returncode, text, error = tui_capture("next", str(number))
-        if returncode != 0:
-            tui_write(state, "error", one_line(error))
-            return returncode
-        pager(text)
-        return 0
-    if action == "review":
-        return tui_run(state, "review", str(number), interactive=True)
-    if action == "approve":
-        # cmd_approve re-reads the body, shows the live hash and title, and
-        # enforces the TTY gate; the TUI must not bypass that with --yes.
-        return tui_run(state, "approve", str(number), interactive=True)
-    if action in ("complete", "cancel"):
-        if not confirm("%s feature #%d%s" % (action, number, tui_title(state, number))):
-            return 0
-        return tui_run(state, action, str(number))
-    if action == "start":
-        return tui_run(state, "task", "start", str(number))
-    if action == "finish":
-        if not confirm("finish task #%d%s" % (number, tui_title(state, number))):
-            return 0
-        return tui_run(state, "task", "done", str(number))
-    if action == "abandon":
-        if not confirm("cancel task #%d%s" % (number, tui_title(state, number))):
-            return 0
-        return tui_run(state, "task", "cancel", str(number))
-    raise CliError("unknown tui action: %s" % action)
+    return tui_state_key(state, action, value)
 
 
 def tui_state_from_env():
@@ -2550,9 +2272,10 @@ def tui_state_root(path=None):
 
 
 def cmd_tui(args):
-    if args.repo:
-        os.environ["SDLC_REPO"] = args.repo
     provided = os.environ.get("SDLC_TUI_STATE")
+    root = tui_state_root(getattr(args, "state", None))
+    if root is None or not flow.is_state_tree(root):
+        raise CliError("no state tree found; pass --state or set $AI_SDLC_STATE")
     if provided:
         if not os.path.isdir(provided) or os.path.islink(provided):
             raise CliError("SDLC_TUI_STATE must be an existing directory")
@@ -2565,25 +2288,37 @@ def cmd_tui(args):
         base = runtime if runtime and os.path.isdir(runtime) else None
         state = tempfile.mkdtemp(prefix="sdlc-tui-", dir=base)
     os.environ["SDLC_TUI_STATE"] = state
-    root = tui_state_root(getattr(args, "state", None))
+    socket_path = os.path.join(state, TUI_SOCKET_NAME)
     try:
-        if root is not None:
-            tui_write(state, "state.json", json.dumps(tui_state_build(root)))
-        else:
-            try:
-                os.unlink(os.path.join(state, "state.json"))
-            except FileNotFoundError:
-                pass
-            tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
+        tui_write(state, "state.json", json.dumps(tui_state_build(root)))
         tui_write(state, "error", "")
-        tui_write(state, "mode", format_tui_mode(TuiMode("features", None)))
+        tui_write(state, "mode", format_tui_state_mode(TuiMode("features", None)))
         rows = tui_write_list(state)
+        try:
+            os.unlink(socket_path)
+        except FileNotFoundError:
+            pass
         extra = list(TUI_FZF_FLAGS)
+        # The socket sits in the owner-only state dir; unsafe is what lets the
+        # watcher drive `reload`, which executes the list and header commands.
+        extra += ["--listen-unsafe", "--listen=%s" % socket_path]
         for binding in tui_bindings(state):
             extra += ["--bind", binding]
-        fzf(rows, tui_header(state),
-            preview="%s {1}" % tui_command("preview"), extra=extra)
+        stop = threading.Event()
+        watcher = threading.Thread(
+            target=tui_state_watch, args=(state, stop), daemon=True)
+        watcher.start()
+        try:
+            fzf(rows, tui_header(state),
+                preview="%s {1}" % tui_command("preview"), extra=extra)
+        finally:
+            stop.set()
+            watcher.join(timeout=TUI_WATCH_INTERVAL + 1)
     finally:
+        try:
+            os.unlink(socket_path)
+        except OSError:
+            pass
         if not provided:
             shutil.rmtree(state, ignore_errors=True)
             os.environ.pop("SDLC_TUI_STATE", None)
@@ -2706,7 +2441,6 @@ def build_parser():
     p.set_defaults(fn=cmd_feature_transition("canceled"))
 
     p = sub.add_parser("tui", help="open the persistent fzf dashboard")
-    p.add_argument("--repo", help="registry repo (default $SDLC_REPO)")
     p.add_argument("--state", metavar="PATH",
                    help="state checkout (default: resolve from the working directory)")
     p.set_defaults(fn=cmd_tui)
