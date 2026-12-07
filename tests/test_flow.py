@@ -1,5 +1,7 @@
 """Tests for the file-registry flow: check, verify, dream, stamp."""
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -505,7 +507,65 @@ Delta.
         self.f.write_state("designs/broken.md", "no fence here\n")
         self.assertEqual(flow.main(["--root", self.f.state, "verify"]), 1)
 
-    def test_empty_state_exits_nonzero(self):
+    def run_flow(self, cwd, argv):
+        old = os.getcwd()
+        os.chdir(cwd)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = flow.main(argv)
+        finally:
+            os.chdir(old)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_tool_checkout_resolves_the_state_tree_named_in_flow_toml(self):
+        with tempfile.TemporaryDirectory() as base:
+            tool = os.path.join(base, "ai-sdlc")
+            state = os.path.join(base, "ai-sdlc-state")
+            os.makedirs(tool)
+            os.makedirs(os.path.join(state, "designs"))
+            with open(os.path.join(state, "flow.toml"), "w") as handle:
+                handle.write('[repos]\ntool = "../ai-sdlc"\n')
+            with open(os.path.join(state, "designs", "svc.md"), "w") as handle:
+                handle.write('+++\nid = "design:svc"\ntitle = "Service"\n+++\n\nBody.\n')
+            code, out, err = self.run_flow(tool, ["status"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("design:svc", out)
+
+    def test_tool_flow_toml_may_name_the_state_tree(self):
+        with tempfile.TemporaryDirectory() as base:
+            tool = os.path.join(base, "ai-sdlc")
+            state = os.path.join(base, "ai-sdlc-state")
+            os.makedirs(tool)
+            os.makedirs(os.path.join(state, "designs"))
+            with open(os.path.join(tool, "flow.toml"), "w") as handle:
+                handle.write('state = "../ai-sdlc-state"\n')
+            with open(os.path.join(state, "flow.toml"), "w") as handle:
+                handle.write("[repos]\n")
+            with open(os.path.join(state, "designs", "svc.md"), "w") as handle:
+                handle.write('+++\nid = "design:svc"\ntitle = "Service"\n+++\n\nBody.\n')
+            code, out, err = self.run_flow(tool, ["status"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("design:svc", out)
+
+    def test_no_state_tree_exits_nonzero_and_names_what_it_looked_for(self):
+        with tempfile.TemporaryDirectory() as bare:
+            code, out, err = self.run_flow(bare, ["status"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("no state tree", err)
+        self.assertIn(bare, err)
+        self.assertIn("flow.toml", err)
+
+    def test_empty_state_tree_exits_zero_and_says_so(self):
+        with tempfile.TemporaryDirectory() as empty:
+            os.makedirs(os.path.join(empty, "designs"))
+            with open(os.path.join(empty, "flow.toml"), "w") as handle:
+                handle.write("[repos]\n")
+            code, out, err = self.run_flow(empty, ["status"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("no designs", out)
+
+    def test_directory_with_no_state_tree_exits_nonzero(self):
         empty = tempfile.TemporaryDirectory()
         self.addCleanup(empty.cleanup)
         self.assertEqual(flow.main(["--root", empty.name, "check"]), 3)

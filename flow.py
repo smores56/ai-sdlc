@@ -149,6 +149,71 @@ def config(root):
         return tomllib.load(handle)
 
 
+def configured_state(root, cfg):
+    """A flow.toml may name the state checkout it configures instead of being one."""
+    for table in (cfg, cfg.get("repos") or {}):
+        if not isinstance(table, dict):
+            continue
+        value = table.get("state")
+        if isinstance(value, dict):
+            value = value.get("root")
+        if isinstance(value, str) and value:
+            return os.path.normpath(os.path.join(root, value))
+    return None
+
+
+def _safe_config(root):
+    try:
+        return config(root)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def is_state_tree(root):
+    """A state checkout carries flow.toml; one that names another state does not."""
+    if not os.path.isfile(os.path.join(root, "flow.toml")):
+        return False
+    return configured_state(root, _safe_config(root)) is None
+
+
+def sibling_state(root):
+    """The checkout beside `root` whose flow.toml names it as its tool."""
+    parent = os.path.dirname(root)
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return None
+    for name in names:
+        candidate = os.path.join(parent, name)
+        if candidate == root or not os.path.isdir(candidate):
+            continue
+        tool = (_safe_config(candidate).get("repos") or {}).get("tool")
+        if not isinstance(tool, str) or not tool:
+            continue
+        if os.path.realpath(os.path.join(candidate, tool)) == os.path.realpath(root):
+            return candidate
+    return None
+
+
+def state_root(start):
+    """Resolve the state checkout to read.
+
+    A state tree reads itself. Otherwise flow.toml here may name a state, or a
+    sibling checkout's flow.toml may name this directory as its tool. Returns
+    (state root or None, a root that was named but is not a state tree).
+    """
+    root = os.path.abspath(start)
+    if is_state_tree(root):
+        return root, None
+    named = configured_state(root, _safe_config(root))
+    if named:
+        return (named if is_state_tree(named) else None), named
+    beside = sibling_state(root)
+    if beside:
+        return (beside if is_state_tree(beside) else None), beside
+    return None, None
+
+
 def resolve(root, cfg, entry):
     """Split `repo:glob` into (repo name, checkout, glob). bare glob = the root."""
     if ":" in entry:
@@ -778,14 +843,24 @@ def main(argv=None):
                      help="print the one-line commit subject that records this pass")
     sub.add_parser("status")
     args = parser.parse_args(argv)
-    root = os.path.abspath(args.root)
+    requested = os.path.abspath(args.root)
+    root, named = state_root(requested)
+    if root is None:
+        if named:
+            print("flow: no state tree at %s, named by %s; no state tree was found here"
+                  % (named, os.path.join(requested, "flow.toml")), file=sys.stderr)
+        else:
+            print("flow: no state tree at %s; looked for flow.toml, a registry directory "
+                  "(principles, designs, decisions, features, dreams), or a sibling "
+                  "checkout naming it as tool" % requested, file=sys.stderr)
+        return 3
+
     cfg = config(root)
     nodes, parse_findings = load(root)
     designs = [n for n in nodes.values() if n.kind == "design"]
 
     if not designs:
-        print("flow: no design nodes under %s" % root, file=sys.stderr)
-        return 3
+        print("flow: no designs under %s" % root)
 
     if args.command == "check":
         found = parse_findings + structural(root, cfg, nodes)
