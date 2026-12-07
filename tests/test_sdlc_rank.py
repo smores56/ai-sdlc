@@ -179,7 +179,7 @@ class RankTest(GhTest):
         self.registry([second, first])
         for feature in (first, second):
             self.serve_issue(issue(100 + feature["number"], "T1: Build", labels=["status:todo"]))
-        out = self.run_cli("next")
+        out = self.run_cli("next", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("(feature #2)", out.stdout)
 
@@ -187,7 +187,7 @@ class RankTest(GhTest):
         self.serve_issue(ranked)
         self.serve_issue(issue(101, "T1: Build", labels=["status:todo"]))
         self.serve_list([second, ranked])
-        out = self.run_cli("next")
+        out = self.run_cli("next", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("(feature #1)", out.stdout)
 

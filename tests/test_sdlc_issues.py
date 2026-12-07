@@ -1,6 +1,7 @@
 """CLI tests against a fake `gh` on PATH that records every call and serves canned JSON."""
 
 import importlib
+import io
 import json
 import os
 import subprocess
@@ -389,7 +390,7 @@ class ListTest(GhTest):
         self.serve_list([self.active, self.done, self.canceled, self.task])
 
     def test_default_excludes_terminal_and_non_features(self):
-        out = self.run_cli("list")
+        out = self.run_cli("list", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#1", out.stdout)
         self.assertIn("Reduce bespoke tooling", out.stdout)
@@ -399,14 +400,14 @@ class ListTest(GhTest):
             self.assertNotIn(missing, out.stdout)
 
     def test_all_includes_closed_and_terminal(self):
-        out = self.run_cli("list", "--all")
+        out = self.run_cli("list", "--all", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         for present in ("#1", "#2", "#3"):
             self.assertIn(present, out.stdout)
         self.assertNotIn("#4", out.stdout)
 
     def test_path_format_is_tab_separated(self):
-        out = self.run_cli("list", "--all", "--format", "path")
+        out = self.run_cli("list", "--all", "--format", "path", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         rows = [line.split("\t") for line in out.stdout.strip().splitlines()]
         self.assertEqual(len(rows), 3)
@@ -416,7 +417,7 @@ class ListTest(GhTest):
         self.assertEqual(rows[2][2], "canceled")
 
     def test_json_format_is_an_array(self):
-        out = self.run_cli("list", "--format", "json")
+        out = self.run_cli("list", "--format", "json", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         rows = json.loads(out.stdout)
         self.assertEqual(len(rows), 1)
@@ -436,12 +437,12 @@ class ListTest(GhTest):
             with self.subTest(labels=extra):
                 labels = ["type:feature", "repo:nix-config", "status:todo", *extra]
                 self.serve_list([issue(9, "Feature", DESIGN, labels)])
-                out = self.run_cli("list")
+                out = self.run_cli("list", "--repo", "test/repo")
                 self.assertEqual(out.returncode, 0, out.stderr)
                 self.assertEqual(out.stdout.strip(), "#9 [%s] nix-config Feature" % expected)
 
     def test_every_gh_call_names_the_registry_repo(self):
-        self.run_cli("list")
+        self.run_cli("list", "--repo", "test/repo")
         for call in self.calls():
             self.assertIn("--repo", call)
             self.assertEqual(call[call.index("--repo") + 1], "test/repo")
@@ -453,14 +454,14 @@ class ShowTest(GhTest):
         self.serve_feature(todo_feature(comments=[comment("sam", "Please clarify the rollout.")]))
 
     def test_show_prints_body_and_comment_thread(self):
-        out = self.run_cli("show", "1")
+        out = self.run_cli("show", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("Use GitHub issues.", out.stdout)
         self.assertIn("Please clarify the rollout.", out.stdout)
         self.assertIn("sam", out.stdout)
 
     def test_show_resolves_a_title_substring(self):
-        out = self.run_cli("show", "bespoke")
+        out = self.run_cli("show", "bespoke", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("Use GitHub issues.", out.stdout)
 
@@ -469,7 +470,7 @@ class StatusTest(GhTest):
     def status(self, **feature_overrides):
         self.serve_feature(approved_feature(**feature_overrides))
         self.serve_tasks()
-        out = self.run_cli("status", "1")
+        out = self.run_cli("status", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout
 
@@ -484,7 +485,7 @@ class StatusTest(GhTest):
                 blocked_by=[sub(12, "T1 scaffold")],
             )
         )
-        out = self.run_cli("status", "1")
+        out = self.run_cli("status", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("design_sha256=%s" % DESIGN_SHA, out.stdout)
         self.assertIn("approved_sha256=%s" % DESIGN_SHA, out.stdout)
@@ -544,21 +545,21 @@ class NextTest(GhTest):
 
     def test_next_uses_one_graphql_fetch(self):
         self.ready_fixture()
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(len(self.calls_for("api", "graphql")), 1)
         self.assertEqual(self.calls_for("issue", "view"), [])
 
     def test_next_prints_the_ready_task(self):
         self.ready_fixture()
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#10", out.stdout)
         self.assertIn("T1: Build", out.stdout)
 
     def test_next_without_feature_uses_first_active(self):
         self.ready_fixture()
-        out = self.run_cli("next")
+        out = self.run_cli("next", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#10", out.stdout)
 
@@ -568,7 +569,7 @@ class NextTest(GhTest):
             issue(10, "T1: Build", labels=["status:todo"], blocked_by=[sub(7, "T0: Setup")])
         )
         self.serve_issue(issue(11, "T2: Wire", labels=["status:done"], state="CLOSED"))
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("#7", out.stderr)
         self.assertIn("blocked by", out.stderr)
@@ -578,13 +579,13 @@ class NextTest(GhTest):
         self.ready_fixture(
             comments=(comment("sam", "Approved design sha256:%s" % sdlc_issues.design_hash(old)),),
         )
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("re-approval", out.stderr)
 
     def test_next_refuses_when_approval_is_missing(self):
         self.ready_fixture(labels=("type:feature", "repo:nix-config", "status:todo"))
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("not approved", out.stderr)
         self.assertIn("approve", out.stderr)
@@ -593,7 +594,7 @@ class NextTest(GhTest):
         self.ready_fixture(
             comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
         )
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#10", out.stdout)
 
@@ -602,7 +603,7 @@ class NextTest(GhTest):
             body=DESIGN + "## Acceptance criteria\n\n- [ ] Make the UI better.\n",
             comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
         )
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 1)
         self.assertEqual(
             out.stderr.strip().splitlines(),
@@ -618,7 +619,7 @@ class NextTest(GhTest):
             body=DESIGN,
             comments=(comment("sam", "Approved design sha256:%s" % DESIGN_SHA),),
         )
-        out = self.run_cli("next", "1")
+        out = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertEqual(out.returncode, 1)
         self.assertIn(
             "  error acceptance-missing #1: no '## Acceptance criteria' section",
@@ -1399,7 +1400,7 @@ class TaskTest(GhTest):
         )
         self.assertNotIn("--remove-blocked-by", edit)
         self.assertIn("blocked_by=[12]", out.stdout)
-        status = self.run_cli("status", "1")
+        status = self.run_cli("status", "1", "--repo", "test/repo")
         self.assertIn("#10 [blocked] T1: Build blocked_by=[12]", status.stdout)
 
     def test_task_edit_replaces_the_edges(self):
@@ -1454,16 +1455,16 @@ class TaskTest(GhTest):
         self.assertEqual(edit[edit.index("--title") + 1], "T1: Build it")
         self.assertNotIn("--add-blocked-by", edit)
         self.assertNotIn("--remove-blocked-by", edit)
-        status = self.run_cli("status", "1")
+        status = self.run_cli("status", "1", "--repo", "test/repo")
         self.assertIn("#10 [blocked] T1: Build it blocked_by=[12]", status.stdout)
 
     def test_next_reflects_a_new_edge(self):
         self.serve_dependency_case()
-        first = self.run_cli("next", "1")
+        first = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertIn("#10", first.stdout)
         out = self.run_cli("task", "edit", "10", "--needs", "12")
         self.assertEqual(out.returncode, 0, out.stderr)
-        after = self.run_cli("next", "1")
+        after = self.run_cli("next", "1", "--repo", "test/repo")
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertIn("#12", after.stdout)
 
@@ -1849,3 +1850,200 @@ class TreeApprovalTest(GhTest):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(len(self.calls_for("issue", "edit")), 1)
         self.assertEqual(self.read_bytes(path), before)
+
+
+class TreeReadTest(GhTest):
+    """`list`, `show`, `status`, and `next` read the state tree with no gh."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree = os.path.join(self.root, "tree")
+        os.makedirs(os.path.join(self.tree, "features"))
+        self.write_tree("flow.toml", "[repos]\n")
+        self.alpha_path = self.write_feature("alpha", "Alpha feature")
+        self.fast_path = self.write_feature("fast", "Fast path")
+        self.unapproved_path = self.write_feature(
+            "unapproved", "Unapproved feature", approved=False)
+        self.write_task("alpha", "01-build", "alpha-build", "Alpha build", "todo")
+        self.wire_path = self.write_task(
+            "fast", "01-wire", "wire", "Wire it", "todo", blocked_by=("task:build",))
+        self.build_path = self.write_task("fast", "02-build", "build", "Build it", "todo")
+
+    def write_tree(self, rel, text):
+        path = os.path.join(self.tree, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        return path
+
+    def write_feature(self, slug, title, approved=True):
+        approval = 'approval = { at = "2026-12-06T10:00:00+00:00" }\n' if approved else ""
+        text = (
+            '+++\n'
+            'id = "feature:%s"\n'
+            'title = "%s"\n'
+            'status = "active"\n'
+            'targets = ["design:state-system"]\n'
+            '%s'
+            '+++\n\n'
+            '## Delta\n\nDo the thing.\n\n'
+            '## Acceptance criteria\n\n- [ ] `sdlc next` prints a task.\n'
+            % (slug, title, approval)
+        )
+        return self.write_tree("features/%s/feature.md" % slug, text)
+
+    def write_task(self, slug, name, task_id, title, status, blocked_by=()):
+        blockers = "".join('blocked_by = ["%s"]\n' % ref for ref in blocked_by)
+        text = (
+            '+++\n'
+            'id = "task:%s"\n'
+            'title = "%s"\n'
+            'status = "%s"\n'
+            'feature = "feature:%s"\n'
+            '%s'
+            '+++\n\n'
+            'Verify: `sdlc next` exits 0.\n'
+            % (task_id, title, status, slug, blockers)
+        )
+        return self.write_tree("features/%s/tasks/%s.md" % (slug, name), text)
+
+    def tree_cli(self, *args):
+        return self.run_cli(
+            *args, extra_env={"AI_SDLC_STATE": self.tree, "SDLC_REPO": ""})
+
+    def fixture_bytes(self):
+        found = {}
+        for directory, _, names in os.walk(self.tree):
+            for name in names:
+                path = os.path.join(directory, name)
+                with open(path, "rb") as fh:
+                    found[path] = fh.read()
+        return found
+
+    def test_list_human_names_the_tree_id_and_approval(self):
+        out = self.tree_cli("list")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(
+            out.stdout.strip().splitlines(),
+            [
+                "feature:alpha [active+approved] Alpha feature",
+                "feature:fast [active+approved] Fast path",
+                "feature:unapproved [active+unapproved] Unapproved feature",
+            ],
+        )
+
+    def test_list_path_prints_each_feature_file(self):
+        out = self.tree_cli("list", "--format", "path")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(
+            out.stdout.strip().splitlines(),
+            [self.alpha_path, self.fast_path, self.unapproved_path],
+        )
+
+    def test_list_json_rows_carry_id_and_null_github_fields(self):
+        out = self.tree_cli("list", "--format", "json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        rows = json.loads(out.stdout)
+        self.assertEqual([row["id"] for row in rows],
+                         ["feature:alpha", "feature:fast", "feature:unapproved"])
+        for row in rows:
+            self.assertIsNone(row["number"])
+            self.assertIsNone(row["url"])
+            self.assertIsNone(row["repo"])
+            self.assertIsNone(row["state"])
+        self.assertEqual(rows[0]["status"], "active")
+        self.assertEqual(rows[0]["approval"], "approved")
+        self.assertEqual(rows[2]["approval"], "missing")
+
+    def test_show_prints_path_facts_body_tasks_and_approval(self):
+        out = self.tree_cli("show", "feature:fast")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("path: %s" % self.fast_path, out.stdout)
+        self.assertIn(
+            "status=active targets=design:state-system approval=approved "
+            "approved_at=2026-12-06T10:00:00+00:00 approved_by=-",
+            out.stdout,
+        )
+        self.assertIn("Do the thing.", out.stdout)
+        self.assertIn("--- tasks ---", out.stdout)
+        self.assertIn("task:wire [blocked] Wire it  <- task:build", out.stdout)
+        self.assertIn("task:build [todo] Build it  <- -", out.stdout)
+        self.assertIn("path: %s" % self.wire_path, out.stdout)
+        self.assertIn("path: %s" % self.build_path, out.stdout)
+
+    def test_show_takes_a_bare_slug(self):
+        out = self.tree_cli("show", "fast")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("path: %s" % self.fast_path, out.stdout)
+        self.assertIn("Do the thing.", out.stdout)
+
+    def test_status_reports_a_task_blocked_by_a_non_terminal_task(self):
+        out = self.tree_cli("status", "fast")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("feature:fast Fast path", out.stdout)
+        self.assertIn("status=active", out.stdout)
+        self.assertIn("targets=design:state-system", out.stdout)
+        self.assertIn("approval=approved", out.stdout)
+        self.assertIn("approved_at=2026-12-06T10:00:00+00:00", out.stdout)
+        self.assertIn("approved_by=-", out.stdout)
+        self.assertIn("tasks: open=2 ready=1 blocked=1", out.stdout)
+        self.assertIn("task:wire [blocked] Wire it blocked_by=task:build", out.stdout)
+        self.assertIn("task:build [todo] Build it blocked_by=-", out.stdout)
+
+    def test_next_refuses_a_feature_with_no_approval_and_leaves_it_byte_identical(self):
+        before = self.fixture_bytes()
+        out = self.tree_cli("next", "unapproved")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(
+            out.stderr.strip(),
+            "feature:unapproved is not approved; ask the human, then run "
+            "'sdlc approve unapproved'",
+        )
+        self.assertEqual(self.fixture_bytes(), before)
+
+    def test_next_returns_the_todo_task_and_skips_a_blocked_one(self):
+        out = self.tree_cli("next", "fast")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(
+            out.stdout.strip(),
+            "task:build [todo] Build it  (feature feature:fast)",
+        )
+
+    def test_next_without_a_key_takes_the_first_approved_feature_by_id(self):
+        out = self.tree_cli("next")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(
+            out.stdout.strip(),
+            "task:alpha-build [todo] Alpha build  (feature feature:alpha)",
+        )
+
+    def test_an_unknown_key_raises_cli_error(self):
+        with self.assertRaises(sdlc_issues.CliError) as caught:
+            sdlc_issues.resolve_tree_feature("feature:nope", self.tree)
+        self.assertIn("no feature", str(caught.exception))
+
+    def test_the_tree_path_never_calls_gh(self):
+        def no_gh(*args, **kwargs):
+            raise AssertionError("gh was called: %r" % (args,))
+
+        class NoGh:
+            def __getattr__(self, name):
+                raise AssertionError("gh was called: %s" % name)
+
+        commands = (
+            ("list",),
+            ("show", "fast"),
+            ("status", "fast"),
+            ("next", "fast"),
+        )
+        with mock.patch.dict(
+            os.environ, {"AI_SDLC_STATE": self.tree, "SDLC_REPO": ""}, clear=False
+        ):
+            for argv in commands:
+                with self.subTest(command=argv[0]):
+                    output = io.StringIO()
+                    with mock.patch.object(sdlc_issues, "gh", no_gh), \
+                            mock.patch.object(sdlc_issues, "GH", NoGh()), \
+                            mock.patch("sys.stdout", output):
+                        code = sdlc_issues.main(list(argv))
+                    self.assertEqual(code, 0, output.getvalue())

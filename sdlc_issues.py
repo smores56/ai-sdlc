@@ -525,6 +525,57 @@ def tree_approval_state(feature):
     return TreeApproval(state, tree_approver(feature.path))
 
 
+def tree_approval_at(feature):
+    record = feature.data.get("approval")
+    if not isinstance(record, dict):
+        return None
+    value = record.get("at")
+    return value if isinstance(value, str) and value else None
+
+
+def tree_targets(feature):
+    return [ref for ref in (feature.data.get("targets") or []) if isinstance(ref, str)]
+
+
+def tree_task_record(task):
+    """The dict `tui_state_task_status` reads for one task node."""
+    return {
+        "id": task.id,
+        "title": task.data.get("title") or "",
+        "status": task.data.get("status") or "",
+        "blocked_by": [ref for ref in (task.data.get("blocked_by") or [])
+                       if isinstance(ref, str)],
+    }
+
+
+def tree_task_index(nodes):
+    return {node.id: tree_task_record(node)
+            for node in nodes.values() if node.kind == "task"}
+
+
+def tree_feature_tasks(feature, nodes):
+    return sorted(
+        (node for node in nodes.values()
+         if node.kind == "task" and node.data.get("feature") == feature.id),
+        key=lambda node: node.path,
+    )
+
+
+def tree_acceptance_errors(feature):
+    """Blocking acceptance errors for the tree path.
+
+    A tree feature states its plan as `## Tasks`; the criteria section is
+    optional there, so its absence alone is not a refusal.
+    """
+    return [problem for problem in acceptance_problems(feature.body)
+            if problem.level == "error" and problem.code != "acceptance-missing"]
+
+
+def selected_repo(args):
+    """The GitHub registry repo, or None when the state tree is the source."""
+    return args.repo or os.environ.get("SDLC_REPO") or None
+
+
 def acceptance_items(body):
     """Checklist items under the section, or None when the section is absent.
 
@@ -1371,7 +1422,42 @@ def cmd_rank(args):
 
 
 def cmd_list(args):
-    repo = args.repo or registry_repo()
+    repo = selected_repo(args)
+    if repo is None:
+        root = tree_root()
+        nodes, _ = flow.load(root)
+        features = sorted(
+            (node for node in nodes.values() if node.kind == "feature"),
+            key=lambda node: node.id,
+        )
+        if args.format == "path":
+            for feature in features:
+                print(feature.path)
+            return
+        if args.format == "json":
+            rows = []
+            for feature in features:
+                rows.append({
+                    "id": feature.id,
+                    "number": None,
+                    "url": None,
+                    "title": feature.data.get("title") or "",
+                    "status": feature.data.get("status") or "?",
+                    "repo": None,
+                    "state": None,
+                    "approval": tree_approval_state(feature).state,
+                })
+            print(json.dumps(rows, indent=2))
+            return
+        for feature in features:
+            status = feature.data.get("status") or "?"
+            suffix = "+approved" if tree_approval_state(feature).state == "approved" else "+unapproved"
+            print("%s [%s] %s" % (
+                feature.id,
+                status + suffix,
+                one_line(feature.data.get("title") or ""),
+            ))
+        return
     features = feature_issues(repo, all_states=args.all)
     if args.format == "path":
         for feature in features:
@@ -1383,6 +1469,7 @@ def cmd_list(args):
             number, title, status, repo = summary(feature)
             rows.append(
                 {
+                    "id": str(number),
                     "number": number,
                     "title": title,
                     "status": status,
@@ -1413,7 +1500,36 @@ def cmd_list(args):
 
 
 def cmd_show(args):
-    repo = registry_repo()
+    repo = selected_repo(args)
+    if repo is None:
+        root = tree_root()
+        _, feature = resolve_tree_feature(args.feature, root)
+        nodes, _ = flow.load(root)
+        approval = tree_approval_state(feature)
+        print("path: %s" % feature.path)
+        print("status=%s targets=%s approval=%s approved_at=%s approved_by=%s" % (
+            feature.data.get("status") or "?",
+            ", ".join(tree_targets(feature)) or "-",
+            approval.state,
+            tree_approval_at(feature) or "-",
+            approval.approver or "-",
+        ))
+        print(clean(feature.body))
+        print("\n--- tasks ---")
+        tasks_by_id = tree_task_index(nodes)
+        tasks = tree_feature_tasks(feature, nodes)
+        if not tasks:
+            print("(no tasks)")
+        for task in tasks:
+            record = tree_task_record(task)
+            print("%s [%s] %s  <- %s" % (
+                task.id,
+                tui_state_task_status(record, tasks_by_id),
+                one_line(record["title"]),
+                ", ".join(record["blocked_by"]) or "-",
+            ))
+            print("  path: %s" % task.path)
+        return
     feature = resolve_feature(repo, args.feature)
     print(clean(feature.get("body") or ""))
     print("\n--- comments ---")
@@ -1469,8 +1585,42 @@ def status_lines(feature, tasks):
     return lines
 
 
+def tree_status_lines(feature, tasks, tasks_by_id):
+    approval = tree_approval_state(feature)
+    statuses = [(task, tui_state_task_status(tree_task_record(task), tasks_by_id))
+                for task in tasks]
+    open_count = sum(1 for _, status in statuses if status not in TUI_STATE_TERMINAL)
+    ready_count = sum(1 for _, status in statuses if status == "todo")
+    blocked_count = sum(1 for _, status in statuses if status == "blocked")
+    lines = [
+        "%s %s" % (feature.id, one_line(feature.data.get("title") or "")),
+        "status=%s" % (feature.data.get("status") or "?"),
+        "targets=%s" % (", ".join(tree_targets(feature)) or "-"),
+        "approval=%s" % approval.state,
+        "approved_at=%s" % (tree_approval_at(feature) or "-"),
+        "approved_by=%s" % (approval.approver or "-"),
+        "tasks: open=%d ready=%d blocked=%d" % (open_count, ready_count, blocked_count),
+    ]
+    for task, status in statuses:
+        record = tree_task_record(task)
+        lines.append("  %s [%s] %s blocked_by=%s" % (
+            task.id,
+            status,
+            one_line(record["title"]),
+            ", ".join(record["blocked_by"]) or "-",
+        ))
+    return lines
+
+
 def cmd_status(args):
-    repo = registry_repo()
+    repo = selected_repo(args)
+    if repo is None:
+        root = tree_root()
+        _, feature = resolve_tree_feature(args.feature, root)
+        nodes, _ = flow.load(root)
+        print("\n".join(tree_status_lines(
+            feature, tree_feature_tasks(feature, nodes), tree_task_index(nodes))))
+        return
     feature = GH.feature_graph(repo, resolve_number(repo, args.feature))
     tasks = sub_tasks(repo, feature)
     print("\n".join(status_lines(feature, tasks)))
@@ -1497,7 +1647,57 @@ def next_number(repo, features):
 
 
 def cmd_next(args):
-    repo = registry_repo()
+    repo = selected_repo(args)
+    if repo is None:
+        root = tree_root()
+        nodes, _ = flow.load(root)
+        if args.feature is not None:
+            _, feature = resolve_tree_feature(args.feature, root)
+        else:
+            features = sorted(
+                (node for node in nodes.values() if node.kind == "feature"),
+                key=lambda node: node.id,
+            )
+            if not features:
+                raise CliError("no features in the state tree at %s" % root)
+            feature = features[0]
+        approval = tree_approval_state(feature)
+        if approval.state != "approved":
+            raise CliError(
+                "%s is not approved; ask the human, then run 'sdlc approve %s'"
+                % (feature.id, feature.id.split(":", 1)[1])
+            )
+        problems = tree_acceptance_errors(feature)
+        if problems:
+            lines = ["%s has invalid acceptance criteria; refusing to start work" % feature.id]
+            lines.extend(
+                "  %s %s %s: %s" % (problem.level, problem.code, feature.id, problem.detail)
+                for problem in problems
+            )
+            raise CliError("\n".join(lines))
+        tasks_by_id = tree_task_index(nodes)
+        tasks = tree_feature_tasks(feature, nodes)
+        for task in tasks:
+            record = tree_task_record(task)
+            if tui_state_task_status(record, tasks_by_id) == "todo":
+                print("%s [todo] %s  (feature %s)" % (
+                    task.id, one_line(record["title"]), feature.id))
+                return
+        open_tasks = []
+        for task in tasks:
+            record = tree_task_record(task)
+            status = tui_state_task_status(record, tasks_by_id)
+            if status not in TUI_STATE_TERMINAL:
+                open_tasks.append((task, record, status))
+        blocked = [
+            "  %s is blocked by %s" % (task.id, ", ".join(record["blocked_by"]))
+            for task, record, status in open_tasks if status == "blocked"
+        ]
+        if blocked:
+            raise CliError("no ready tasks for %s\n%s" % (feature.id, "\n".join(blocked)))
+        if not open_tasks:
+            raise CliError("no ready tasks for %s: no open tasks" % feature.id)
+        raise CliError("no ready tasks for %s: no task is status:todo" % feature.id)
     if args.feature is not None:
         number = resolve_number(repo, args.feature)
     else:
@@ -2447,14 +2647,17 @@ def build_parser():
 
     p = sub.add_parser("show", help="print a feature body and comments")
     feature_arg(p)
+    p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_show)
 
     p = sub.add_parser("status", help="approval and task state of a feature")
     feature_arg(p)
+    p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("next", help="print the next ready task")
+    p = sub.add_parser("next", help="print the next ready task (state tree: first feature by id)")
     feature_arg(p, required=False)
+    p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_next)
 
     p = sub.add_parser("rank", help="rank active features by metadata")
