@@ -246,9 +246,26 @@ def claim_list(node):
 def structural(root, cfg, nodes):
     found = []
     for proposal in _md(os.path.join(root, "principles", "proposed")):
+        where = rel(root, proposal)
+        try:
+            data, _ = parse(proposal)
+        except FrontmatterError as exc:
+            found.append(Finding("proposal-invalid", "error", str(exc), where))
+            continue
+        if not (isinstance(data.get("id"), str) and data["id"].startswith("principle:")):
+            found.append(Finding("proposal-invalid", "error",
+                                 'id must be "principle:<slug>"', where))
+        if not isinstance(data.get("title"), str) or not data["title"].strip():
+            found.append(Finding("proposal-invalid", "error", "title is required", where))
+        replaces = data.get("replaces")
+        if replaces is not None:
+            if not isinstance(replaces, str) or not os.path.isfile(
+                    os.path.join(root, replaces)):
+                found.append(Finding("proposal-invalid", "error",
+                                     "replaces must name an existing principle file",
+                                     where))
         found.append(Finding("principle-proposed", "info",
-                             "awaiting human promotion into principles/",
-                             rel(root, proposal)))
+                             "awaiting human promotion into principles/", where))
     for node in nodes.values():
         if node.kind == "design":
             state = node.data.get("state", "current")
@@ -384,6 +401,15 @@ def structural(root, cfg, nodes):
             if lands is not None and not isinstance(lands, dict):
                 found.append(Finding("bad-frontmatter", "error", "lands must be a table",
                                      node.path, node.id))
+            elif isinstance(lands, dict):
+                for key in ("claims", "decisions", "files"):
+                    value = lands.get(key)
+                    if value is not None and not (
+                            isinstance(value, list)
+                            and all(isinstance(item, str) for item in value)):
+                        found.append(Finding("bad-frontmatter", "error",
+                                             "lands.%s must be a list of strings" % key,
+                                             node.path, node.id))
         if node.kind == "task":
             dangling(nodes, found, node, "feature", "feature", "dangling-ref")
     return found

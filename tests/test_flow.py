@@ -238,6 +238,20 @@ check = { kind = "file", path = "" }
         self.assertIn("principle-proposed", self.f.codes())
         self.assertNotIn("principle:lighter", self.f.nodes())
 
+    def test_an_invalid_proposal_is_an_error(self):
+        self.f.write_state("principles/proposed/bad.md", "+++\ntitle = \"t\"\n+++\n\nbody\n")
+        self.assertIn("proposal-invalid", self.f.codes())
+
+    def test_a_proposal_replacing_a_missing_file_is_an_error(self):
+        self.f.write_state("principles/proposed/bad.md",
+                           '+++\nid = "principle:x"\ntitle = "X"\n'
+                           'replaces = "principles/gone.md"\n+++\n\nbody\n')
+        self.assertIn("proposal-invalid", self.f.codes())
+
+    def test_lands_entries_must_be_lists_of_strings(self):
+        self.f.write_feature("active", 'lands = { claims = "design:svc#C1" }')
+        self.assertIn("bad-frontmatter", self.f.codes())
+
     def test_broken_regex_is_a_finding_not_a_crash(self):
         self.f.extra = """
 [[claims]]
