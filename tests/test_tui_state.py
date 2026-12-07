@@ -158,6 +158,8 @@ class StateDashboardTest(unittest.TestCase):
         env["GIT_EDITOR"] = self.editor
         env["VISUAL"] = self.editor
         env["EDITOR"] = self.editor
+        # The machine's own checkout must not decide what a test reads.
+        env.pop("AI_SDLC_STATE", None)
         if tui_state:
             env["SDLC_TUI_STATE"] = self.tui
         else:
@@ -307,6 +309,21 @@ class StateDashboardTest(unittest.TestCase):
         _, rows = self.fzf_calls()
         self.assertTrue(any("feature:alpha" in row for row in rows))
         self.assertTrue(any("feature:beta" in row for row in rows))
+        self.assertFalse(os.path.exists(self.gh_log))
+
+    def test_env_names_the_state_tree_from_any_directory(self):
+        empty = os.path.join(self.root, "empty")
+        os.makedirs(empty)
+        os.chmod(empty, 0o700)
+        env = self.env(empty, tui_state=False)
+        env["AI_SDLC_STATE"] = self.tree
+        result = subprocess.run(
+            [sys.executable, CLI, "tui"], cwd=empty, capture_output=True,
+            text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, rows = self.fzf_calls()
+        self.assertTrue(any("feature:alpha" in row for row in rows))
         self.assertFalse(os.path.exists(self.gh_log))
 
     def test_issues_mode_without_a_state_tree_keeps_its_bindings(self):

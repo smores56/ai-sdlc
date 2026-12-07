@@ -2538,9 +2538,15 @@ def tui_state_from_env():
 
 
 def tui_state_root(path=None):
-    start = os.path.abspath(path) if path else os.getcwd()
-    root, _ = flow.state_root(start)
-    return root
+    if path:
+        return flow.state_root(os.path.abspath(path))[0]
+    # The shell env names the machine's state checkout ($AI_SDLC_STATE); the
+    # working directory is the fallback, so running the dashboard from anywhere
+    # still lands on the stack.
+    named = os.environ.get("AI_SDLC_STATE")
+    if named and flow.is_state_tree(named):
+        return os.path.abspath(named)
+    return flow.state_root(os.getcwd())[0]
 
 
 def cmd_tui(args):
