@@ -247,7 +247,10 @@ def expand(root, cfg, entry):
 
 
 def git(repo, *args):
-    proc = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    # A hook inherits its repo's GIT_DIR; that must not redirect -C into another checkout.
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    proc = subprocess.run(["git", "-C", repo, *args], env=env, capture_output=True, text=True)
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 

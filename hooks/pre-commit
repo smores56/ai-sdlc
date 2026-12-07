@@ -4,6 +4,9 @@
 set -eu
 
 root=$(git rev-parse --show-toplevel)
+# A worktree's toplevel is not beside the tool; the common dir's parent is.
+common=$(git rev-parse --git-common-dir)
+common_root=$(cd "$common" && cd .. && pwd)
 tool=$(sed -n 's/^[[:space:]]*tool[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$root/flow.toml" | head -n 1)
 if [ -z "$tool" ]; then
     echo "pre-commit: flow.toml names no tool checkout" >&2
@@ -11,7 +14,7 @@ if [ -z "$tool" ]; then
 fi
 case $tool in
     /*) ;;
-    *) tool="$root/$tool" ;;
+    *) tool="$common_root/$tool" ;;
 esac
 if [ ! -f "$tool/flow.py" ]; then
     echo "pre-commit: no flow.py at $tool" >&2

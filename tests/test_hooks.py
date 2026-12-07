@@ -14,9 +14,10 @@ import flow  # noqa: E402
 PRINCIPLE = '+++\nid = "principle:p"\ntitle = "P"\n+++\n\nBody.\n'
 
 
-def git(repo, *args, check=True):
+def git(repo, *args, check=True, extra_env=None):
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    env.update(extra_env or {})
     return subprocess.run(["git", "-C", repo, *args], env=env, check=check,
                           capture_output=True, text=True)
 
@@ -30,16 +31,8 @@ class HookTest(unittest.TestCase):
         os.makedirs(os.path.join(self.state, "designs"))
         self.write("flow.toml", '[repos]\ntool = "%s"\n[dream]\ngrace_hours = 0\n' % MODULE_DIR)
         self.write("principles/p.md", PRINCIPLE)
-        pin = flow.blob(os.path.join(self.state, "principles", "p.md"))
-        head = git(MODULE_DIR, "rev-parse", "--short", "HEAD").stdout.strip()
-        self.write("designs/d.md", "\n".join([
-            "+++", 'id = "design:d"', 'title = "D"', 'state = "current"',
-            'scope = ["tool:flow.py"]',
-            'verified = { at = "2026-12-06", commits = { tool = "%s" } }' % head,
-            'principles = { "principle:p" = "%s" }' % pin,
-            "", "[[claims]]", 'id = "C1"', 'text = "one parser"',
-            'check = { kind = "grep", pattern = "def load\\\\(", path = "tool:flow.py" }',
-            "+++", "", "Body.", ""]))
+        self.write("designs/d.md", self.design())
+
         git(self.state, "init", "-q")
         git(self.state, "add", "-A")
         git(self.state, "commit", "-qm", "state")
@@ -47,15 +40,30 @@ class HookTest(unittest.TestCase):
                                     self.state], capture_output=True, text=True)
         self.assertEqual(installed.returncode, 0, installed.stderr)
 
+    def design(self, verified=True):
+        pin = flow.blob(os.path.join(self.state, "principles", "p.md"))
+        head = git(MODULE_DIR, "rev-parse", "--short", "HEAD").stdout.strip()
+        lines = ["+++", 'id = "design:d"', 'title = "D"', 'state = "current"',
+                 'scope = ["tool:flow.py"]']
+        if verified:
+            lines.append('verified = { at = "2026-12-06", commits = { tool = "%s" } }'
+                         % head)
+        lines += ['principles = { "principle:p" = "%s" }' % pin,
+                  "", "[[claims]]", 'id = "C1"', 'text = "one parser"',
+                  'check = { kind = "grep", pattern = "def load\\\\(", path = "tool:flow.py" }',
+                  "+++", "", "Body.", ""]
+        return "\n".join(lines)
+
     def write(self, rel, text):
         path = os.path.join(self.state, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(text)
 
-    def commit(self, message):
-        git(self.state, "add", "-A")
-        return git(self.state, "commit", "-qm", message, check=False)
+    def commit(self, message, git_dir=None):
+        extra = {"GIT_DIR": git_dir} if git_dir else None
+        git(self.state, "add", "-A", extra_env=extra)
+        return git(self.state, "commit", "-qm", message, check=False, extra_env=extra)
 
     def test_a_principle_edit_is_refused(self):
         self.write("principles/p.md", PRINCIPLE + "\nMore.\n")
@@ -84,11 +92,50 @@ class HookTest(unittest.TestCase):
         self.assertIn("commits = {", shown)
         self.assertNotIn("commits = { }", shown)
 
+    def test_stamp_records_the_tool_commit_under_the_hooks_git_dir(self):
+        self.write("designs/d.md", self.design(verified=False))
+        tool_head = git(MODULE_DIR, "rev-parse", "--short", "HEAD").stdout.strip()
+        state_head = git(self.state, "rev-parse", "--short", "HEAD").stdout.strip()
+        result = self.commit("notes", git_dir=os.path.join(self.state, ".git"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shown = git(self.state, "show", "HEAD:designs/d.md").stdout
+        self.assertIn('"tool" = "%s"' % tool_head, shown)
+        self.assertNotIn('"tool" = "%s"' % state_head, shown)
+
     def test_installer_refuses_a_non_state_directory(self):
         result = subprocess.run(["sh", os.path.join(MODULE_DIR, "hooks", "install.sh"),
                                  self.tmp.name], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("flow.toml", result.stderr)
+
+
+class WorktreeHookTest(unittest.TestCase):
+    """A state worktree resolves the tool beside the main checkout, not its own parent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tool = os.path.join(self.tmp.name, "tool")
+        os.symlink(MODULE_DIR, self.tool)
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "flow.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[repos]\ntool = "../tool"\n[dream]\ngrace_hours = 0\n')
+        git(self.state, "init", "-q")
+        git(self.state, "add", "-A")
+        git(self.state, "commit", "-qm", "state")
+        installed = subprocess.run(["sh", os.path.join(MODULE_DIR, "hooks", "install.sh"),
+                                    self.state], capture_output=True, text=True)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.worktree = os.path.join(self.state, ".worktrees", "w")
+        git(self.state, "worktree", "add", "-q", self.worktree, "-b", "w")
+
+    def test_a_worktree_commit_resolves_the_sibling_tool(self):
+        with open(os.path.join(self.worktree, "notes.md"), "w", encoding="utf-8") as handle:
+            handle.write("notes\n")
+        git(self.worktree, "add", "-A")
+        result = git(self.worktree, "commit", "-qm", "notes", check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
