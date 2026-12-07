@@ -520,17 +520,16 @@ def tree_approver(path):
 
 
 def tree_approval_state(feature):
-    """Presence of the approval table is the whole state; history is the who."""
-    state = "approved" if isinstance(feature.data.get("approval"), dict) else "missing"
+    """A well-formed approval table is the whole state; history is the who."""
+    state = "approved" if flow.valid_approval(feature.data.get("approval")) else "missing"
     return TreeApproval(state, tree_approver(feature.path))
 
 
 def tree_approval_at(feature):
     record = feature.data.get("approval")
-    if not isinstance(record, dict):
+    if not flow.valid_approval(record):
         return None
-    value = record.get("at")
-    return value if isinstance(value, str) and value else None
+    return record["at"]
 
 
 def tree_targets(feature):

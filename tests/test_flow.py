@@ -528,6 +528,50 @@ Delta.
         self.f.write_task("two", status="done")
         self.assertEqual(self.f.codes(), [])
 
+    def test_task_without_a_feature_is_an_error(self):
+        self.f.write_state("features/fast/tasks/one.md",
+                           '+++\nid = "task:one"\ntitle = "Task"\nstatus = "todo"\n'
+                           '+++\n\nTask.\n')
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found if item.code == "missing-ref"],
+                         [path])
+
+    def test_task_feature_must_be_a_string(self):
+        self.f.write_state("features/fast/tasks/one.md",
+                           '+++\nid = "task:one"\ntitle = "Task"\nstatus = "todo"\n'
+                           'feature = 7\n+++\n\nTask.\n')
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found if item.code == "missing-ref"],
+                         [path])
+
+    def test_approval_at_must_be_a_string(self):
+        self.f.write_feature("active", "approval = { at = 7 }")
+        path = os.path.join(self.f.state, "features/fast/feature.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found
+                          if item.code == "bad-frontmatter"], [path])
+
+    def test_approval_must_be_a_table(self):
+        self.f.write_feature("active", 'approval = "2026-12-07T12:00:00+00:00"')
+        path = os.path.join(self.f.state, "features/fast/feature.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found
+                          if item.code == "bad-frontmatter"], [path])
+
+    def test_approval_at_must_parse_as_a_timestamp(self):
+        self.f.write_feature("active", 'approval = { at = "not a date" }')
+        path = os.path.join(self.f.state, "features/fast/feature.md")
+        found = self.f.dream()
+        self.assertEqual([item.path for item in found
+                          if item.code == "bad-frontmatter"], [path])
+
+    def test_well_formed_approval_reports_nothing(self):
+        self.f.write_feature("active",
+                             'approval = { at = "2026-12-07T12:00:00+00:00" }')
+        self.assertEqual(self.f.codes(), [])
+
     # stamping
 
     def test_stamp_records_the_commit_and_clears_scope_drift(self):

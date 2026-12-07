@@ -1801,6 +1801,17 @@ class TreeApprovalTest(GhTest):
         self.assertEqual(approval.state, "missing")
         self.assertIsNone(approval.approver)
 
+    def test_reader_reports_missing_for_a_malformed_record(self):
+        for extra in (
+            "approval = { at = 7 }\n",
+            'approval = "2026-12-07T12:00:00+00:00"\n',
+            'approval = { at = "not a date" }\n',
+        ):
+            with self.subTest(extra=extra):
+                self.write_feature(extra=extra)
+                approval = self.read_approval()
+                self.assertEqual(approval.state, "missing")
+
     def test_reader_reports_the_last_commit_approver(self):
         path = self.write_feature()
         env = dict(

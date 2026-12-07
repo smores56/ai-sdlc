@@ -370,6 +370,20 @@ def claim_list(node):
     return claims if isinstance(claims, list) else []
 
 
+def valid_approval(value):
+    """A stamp is exactly `{ at = <ISO-8601 timestamp> }`; anything else is no approval."""
+    if not isinstance(value, dict) or set(value) != {"at"}:
+        return False
+    at = value["at"]
+    if not isinstance(at, str) or "T" not in at:
+        return False
+    try:
+        datetime.datetime.fromisoformat(at)
+    except ValueError:
+        return False
+    return True
+
+
 def structural(root, cfg, nodes):
     found = []
     for proposal in _md(os.path.join(root, "principles", "proposed")):
@@ -394,6 +408,10 @@ def structural(root, cfg, nodes):
         found.append(Finding("principle-proposed", "info",
                              "awaiting human promotion into principles/", where))
     for node in nodes.values():
+        if "approval" in node.data and not valid_approval(node.data.get("approval")):
+            found.append(Finding("bad-frontmatter", "error",
+                                 "approval must be { at = <ISO-8601 timestamp> }",
+                                 node.path, node.id))
         if node.kind == "design":
             state = node.data.get("state", "current")
             if state not in DESIGN_STATES:
@@ -573,7 +591,12 @@ def structural(root, cfg, nodes):
                                      "answered: delete it, git keeps the record",
                                      node.path, node.id))
         if node.kind == "task":
-            dangling(nodes, found, node, "feature", "feature", "dangling-ref")
+            feature = node.data.get("feature")
+            if not isinstance(feature, str):
+                found.append(Finding("missing-ref", "error", "task names no feature",
+                                     node.path, node.id))
+            else:
+                dangling(nodes, found, node, "feature", "feature", "dangling-ref")
             status = node.data.get("status")
             if status is not None and status not in TASK_STATUSES:
                 found.append(Finding("bad-status", "error", "unknown task status %r"
