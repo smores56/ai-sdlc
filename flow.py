@@ -221,7 +221,7 @@ def resolve(root, cfg, entry):
         base = (cfg.get("repos") or {}).get(name)
         if base is None:
             return None, None, entry
-        return name, os.path.normpath(os.path.join(root, base)), pattern
+        return name, os.path.normpath(os.path.join(repo_root(root), base)), pattern
     return "home", root, entry
 
 
@@ -252,6 +252,14 @@ def git(repo, *args):
            if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     proc = subprocess.run(["git", "-C", repo, *args], env=env, capture_output=True, text=True)
     return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def repo_root(root):
+    """`[repos]` paths are relative to the main checkout, not one of its worktrees."""
+    common = git(root, "rev-parse", "--git-common-dir")
+    if common is None:
+        return os.getcwd()
+    return os.path.dirname(os.path.abspath(os.path.join(root, common)))
 
 
 def toplevel(repo):

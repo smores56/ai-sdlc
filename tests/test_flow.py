@@ -532,6 +532,42 @@ Delta.
         self.assertEqual(code, 0, err)
         self.assertIn("design:svc", out)
 
+    def test_worktree_check_resolves_repos_from_the_main_checkout(self):
+        with tempfile.TemporaryDirectory() as base:
+            tool = os.path.join(base, "ai-sdlc")
+            estate = os.path.join(base, "homelab-platform")
+            state = os.path.join(base, "state")
+            for path in (tool, estate, state):
+                os.makedirs(path)
+            with open(os.path.join(tool, "flow.py"), "w") as handle:
+                handle.write("# tool\n")
+            with open(os.path.join(estate, "app.py"), "w") as handle:
+                handle.write("PORT = 8080\n")
+            with open(os.path.join(state, "flow.toml"), "w") as handle:
+                handle.write('[repos]\ntool = "../ai-sdlc"\n'
+                             'estate = "../homelab-platform"\n')
+            os.makedirs(os.path.join(state, "designs"))
+            with open(os.path.join(state, "designs", "svc.md"), "w") as handle:
+                handle.write("\n".join([
+                    "+++", 'id = "design:svc"', 'title = "Service"',
+                    'state = "current"', 'scope = ["estate:**"]',
+                    "", "[[claims]]", 'id = "C1"', 'text = "port"',
+                    'check = { kind = "grep", pattern = "8080", path = "estate:app.py" }',
+                    "+++", "", "Body.", ""]))
+            git(state, "init", "-q")
+            git(state, "add", "-A")
+            git(state, "commit", "-qm", "state")
+            worktree = os.path.join(state, ".worktrees", "slug")
+            git(state, "worktree", "add", "-q", "-b", "slug", worktree)
+            cfg = flow.config(worktree)
+            self.assertEqual(flow.resolve(worktree, cfg, "tool:flow.py")[1], tool)
+            self.assertEqual(flow.expand(worktree, cfg, "estate:app.py"),
+                             [os.path.join(estate, "app.py")])
+            code, out, err = self.run_flow(worktree, ["check"])
+            self.assertEqual(code, 0, out + err)
+            code, out, err = self.run_flow(worktree, ["verify"])
+            self.assertEqual(code, 0, out + err)
+
     def test_tool_flow_toml_may_name_the_state_tree(self):
         with tempfile.TemporaryDirectory() as base:
             tool = os.path.join(base, "ai-sdlc")
