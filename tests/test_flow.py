@@ -607,5 +607,89 @@ Delta.
         self.assertEqual(flow.main(["--root", empty.name, "check"]), 3)
 
 
+class SetApprovalTest(unittest.TestCase):
+    AT = "2026-12-07T12:00:00+00:00"
+    LINE = 'approval = { at = "2026-12-07T12:00:00+00:00" }'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "feature.md")
+
+    def write(self, text):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_inserts_before_the_first_table_header(self):
+        self.write(
+            '+++\n'
+            'id = "feature:fast"\n'
+            'title = "Fast path"\n'
+            'targets = ["design:svc"]\n'
+            '\n'
+            '[extra]\n'
+            'note = "keep"\n'
+            '+++\n'
+            '\n'
+            'Delta.\n'
+        )
+        flow.set_approval(self.path, self.AT)
+        text = self.read()
+        self.assertIn(self.LINE, text)
+        self.assertLess(text.index(self.LINE), text.index("[extra]"))
+        data, body = flow.parse(self.path)
+        self.assertEqual(data["approval"], {"at": self.AT})
+        self.assertEqual(data["title"], "Fast path")
+        self.assertEqual(data["targets"], ["design:svc"])
+        self.assertEqual(data["extra"], {"note": "keep"})
+        self.assertEqual(body, "Delta.")
+
+    def test_replaces_the_existing_line_in_place(self):
+        old = 'approval = { at = "old" }'
+        self.write(
+            '+++\n'
+            'id = "feature:fast"\n'
+            'title = "Fast path"\n'
+            'targets = ["design:svc"]\n'
+            + old + "\n"
+            '+++\n'
+            '\n'
+            'Delta.\n'
+        )
+        flow.set_approval(self.path, self.AT)
+        text = self.read()
+        self.assertNotIn(old, text)
+        self.assertEqual(text.count(self.LINE), 1)
+        self.assertEqual(
+            text.splitlines().index(self.LINE),
+            text.splitlines().index('targets = ["design:svc"]') + 1,
+        )
+        data, body = flow.parse(self.path)
+        self.assertEqual(data["approval"], {"at": self.AT})
+        self.assertEqual(data["title"], "Fast path")
+        self.assertEqual(body, "Delta.")
+
+    def test_refuses_when_the_record_would_not_land_at_the_top_level(self):
+        self.write(
+            '+++\n'
+            'id = "feature:fast"\n'
+            'title = "Fast path"\n'
+            '[approval]\n'
+            'value = 1\n'
+            'approval = { at = "old" }\n'
+            '+++\n'
+            '\n'
+            'Delta.\n'
+        )
+        before = self.read()
+        with self.assertRaises(flow.FrontmatterError):
+            flow.set_approval(self.path, self.AT)
+        self.assertEqual(self.read(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ canonical design hash.
 """
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -470,6 +471,58 @@ def criteria_hash(body):
     normalized = "\n".join(lines)
     normalized = re.sub(r"(?m)^([ \t]*[-*][ \t]+)\[[xX]\]", r"\1[ ]", normalized)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+TreeApproval = namedtuple("TreeApproval", "state approver")
+
+
+def tree_root():
+    """The state checkout tree-facing commands read: $AI_SDLC_STATE, else the cwd."""
+    root = tui_state_root(None)
+    if not root or not flow.is_state_tree(root):
+        raise CliError("no state tree found; pass --repo for the GitHub path")
+    return root
+
+
+def find_tree_feature(root, key):
+    """The feature node for `feature:<slug>` or a bare slug; ambiguity raises."""
+    nodes, _ = flow.load(root)
+    matches = [
+        node for node in nodes.values()
+        if node.kind == "feature" and (node.id == key or node.id == "feature:" + key)
+    ]
+    if len(matches) > 1:
+        raise CliError(
+            "feature %r is ambiguous in the state tree at %s: %s"
+            % (key, root, ", ".join(sorted(node.id for node in matches)))
+        )
+    return matches[0] if matches else None
+
+
+def resolve_tree_feature(key, root=None):
+    """(root, feature) for a tree feature; a missing key raises."""
+    root = tree_root() if root is None else root
+    feature = find_tree_feature(root, key)
+    if feature is None:
+        raise CliError("no feature %r in the state tree at %s" % (key, root))
+    return root, feature
+
+
+def tree_approver(path):
+    """`<author> <date>` of the last commit touching the file, or None."""
+    if not path:
+        return None
+    output = flow.git(
+        os.path.dirname(path), "log", "-1", "--format=%an %cs", "--",
+        os.path.basename(path),
+    )
+    return output.strip() if output else None
+
+
+def tree_approval_state(feature):
+    """Presence of the approval table is the whole state; history is the who."""
+    state = "approved" if isinstance(feature.data.get("approval"), dict) else "missing"
+    return TreeApproval(state, tree_approver(feature.path))
 
 
 def acceptance_items(body):
@@ -1503,10 +1556,25 @@ def cmd_next(args):
     raise CliError("no ready tasks for #%d: no task is status:todo" % feature["number"])
 
 
+def approve_tree(feature, yes):
+    prompt = "approve %s" % feature.id
+    if not yes and not confirm(prompt):
+        raise CliError("not approved")
+    at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    flow.set_approval(feature.path, at)
+    print("approved %s at %s" % (feature.id, at))
+
+
 def cmd_approve(args):
     if not args.yes and not sys.stdin.isatty():
         raise CliError("approve requires a TTY; pass --yes for a non-interactive approval")
-    repo = registry_repo()
+    if not args.repo:
+        root = tree_root()
+        if not args.feature:
+            raise CliError("approve needs a feature; pass --repo for the GitHub path")
+        approve_tree(resolve_tree_feature(args.feature, root)[1], args.yes)
+        return
+    repo = args.repo
     feature = next_feature(repo, args.feature)
     if "type:feature" not in labels_of(feature):
         raise CliError("#%d is not a feature (missing type:feature); refusing to approve" % feature["number"])
@@ -2397,6 +2465,7 @@ def build_parser():
     p = sub.add_parser("approve", help="record human approval of the design")
     feature_arg(p, required=False)
     p.add_argument("--yes", action="store_true", help="skip the TTY confirmation")
+    p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_approve)
 
     p = sub.add_parser("new", help="create a feature issue")

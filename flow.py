@@ -792,6 +792,31 @@ def set_verified(path, at, commits):
     return True
 
 
+def set_approval(path, at):
+    """Rewrite only the top-level `approval` line, atomically, then re-check it."""
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    end = fence_end(lines)
+    if end is None:
+        raise FrontmatterError("%s: no closing fence" % path)
+    line = 'approval = { at = "%s" }' % at
+    index = next((i for i in range(1, end) if lines[i].startswith("approval")), None)
+    if index is None:
+        index = next((i for i in range(1, end) if lines[i].lstrip().startswith("[")), end)
+        lines.insert(index, line)
+    else:
+        lines[index] = line
+    data, _ = parse_lines(lines)
+    if not isinstance(data.get("approval"), dict) or data["approval"] != {"at": at}:
+        raise FrontmatterError("%s: approval did not land at the top level" % path)
+    directory = os.path.dirname(path)
+    handle, temp = tempfile.mkstemp(dir=directory, prefix=".flow-")
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n")
+    os.replace(temp, path)
+    return True
+
+
 def parse_lines(lines):
     if not lines or lines[0].strip() != FENCE:
         raise FrontmatterError("missing %s fence on line 1" % FENCE)

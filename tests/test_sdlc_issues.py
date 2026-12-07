@@ -14,6 +14,8 @@ from support import COMMENT_AT, CRITERIA, DESIGN, DESIGN_SHA, MODULE_DIR, run_cl
 
 import sdlc_issues
 
+import flow
+
 FAKE_GH = '''#!{python}
 import json, os, sys
 
@@ -637,7 +639,7 @@ class ApproveTest(GhTest):
         self.assertEqual(self.calls(), [])
 
     def test_adds_label_and_posts_hash_comment(self):
-        out = self.run_cli("approve", "1", "--yes")
+        out = self.run_cli("approve", "1", "--yes", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         edits = self.calls_for("issue", "edit")
         self.assertEqual(len(edits), 1)
@@ -677,7 +679,7 @@ class ApproveTest(GhTest):
             with self.subTest(expected=expected):
                 self.reset_calls()
                 self.serve_feature(todo_feature(body=DESIGN + section))
-                out = self.run_cli("approve", "1", "--yes")
+                out = self.run_cli("approve", "1", "--yes", "--repo", "test/repo")
                 self.assertEqual(out.returncode, 1)
                 self.assertEqual(out.stderr.strip(), expected)
                 self.assertEqual(self.calls_for("issue", "edit"), [])
@@ -688,7 +690,7 @@ class ApproveTest(GhTest):
             "## Acceptance criteria\n\n- [ ] TBD\n- [ ] Make it better.\n"
         )
         self.serve_feature(todo_feature(body=body))
-        out = self.run_cli("approve", "1", "--yes")
+        out = self.run_cli("approve", "1", "--yes", "--repo", "test/repo")
         self.assertEqual(out.returncode, 1)
         self.assertEqual(
             out.stderr.strip().splitlines(),
@@ -705,14 +707,14 @@ class ApproveTest(GhTest):
         task = issue(10, "Task", DESIGN, ["status:todo"])
         self.serve_list([self.feature, task])
         self.serve_issue(task)
-        out = self.run_cli("approve", "10", "--yes")
+        out = self.run_cli("approve", "10", "--yes", "--repo", "test/repo")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("type:feature", out.stderr + out.stdout)
 
     def test_removes_needs_reapproval_when_present(self):
         self.feature["labels"].append(label("status:needs-reapproval"))
         self.serve_issue(self.feature)
-        out = self.run_cli("approve", "1", "--yes")
+        out = self.run_cli("approve", "1", "--yes", "--repo", "test/repo")
         self.assertEqual(out.returncode, 0, out.stderr)
         edit = self.calls_for("issue", "edit")[0]
         self.assertEqual(edit[edit.index("--remove-label") + 1], "status:needs-reapproval")
@@ -1738,3 +1740,112 @@ class TransitionRefusalTest(GhTest):
         out = self.run_cli("task", "start", "7")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("CLOSED", out.stderr)
+
+
+class TreeApprovalTest(GhTest):
+    def setUp(self):
+        super().setUp()
+        self.tree = os.path.join(self.root, "tree")
+        os.makedirs(os.path.join(self.tree, "features"))
+        self.write_tree("flow.toml", "[repos]\n")
+
+    def write_tree(self, rel, text):
+        path = os.path.join(self.tree, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        return path
+
+    def write_feature(self, slug="fast", extra=""):
+        text = (
+            '+++\n'
+            'id = "feature:%s"\n'
+            'title = "Fast path"\n'
+            'status = "active"\n'
+            '%s'
+            '+++\n\n'
+            '## Delta\n\nDo the thing.\n'
+            % (slug, extra)
+        )
+        return self.write_tree("features/%s/feature.md" % slug, text)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def approve_cli(self, slug="fast", extra_env=None):
+        env = {"AI_SDLC_STATE": self.tree}
+        env.update(extra_env or {})
+        return self.run_cli("approve", slug, "--yes", extra_env=env)
+
+    def read_approval(self, slug="fast"):
+        _, feature = sdlc_issues.resolve_tree_feature(slug, self.tree)
+        return sdlc_issues.tree_approval_state(feature)
+
+    def test_approve_writes_a_record_the_reader_calls_approved(self):
+        path = self.write_feature()
+        out = self.approve_cli()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("feature:fast", out.stdout)
+        data, body = flow.parse(path)
+        self.assertIn("at", data["approval"])
+        self.assertEqual(body, "## Delta\n\nDo the thing.")
+        approval = self.read_approval()
+        self.assertEqual(approval.state, "approved")
+        self.assertIsNone(approval.approver)
+
+    def test_reader_reports_missing_without_a_record(self):
+        self.write_feature()
+        approval = self.read_approval()
+        self.assertEqual(approval.state, "missing")
+        self.assertIsNone(approval.approver)
+
+    def test_reader_reports_the_last_commit_approver(self):
+        path = self.write_feature()
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Sam",
+            GIT_AUTHOR_EMAIL="sam@example.com",
+            GIT_COMMITTER_NAME="Sam",
+            GIT_COMMITTER_EMAIL="sam@example.com",
+            GIT_AUTHOR_DATE="2026-12-07T12:00:00+00:00",
+            GIT_COMMITTER_DATE="2026-12-07T12:00:00+00:00",
+        )
+        subprocess.run(["git", "-C", self.tree, "init", "-q"], check=True, env=env)
+        subprocess.run(["git", "-C", self.tree, "add", path], check=True, env=env)
+        subprocess.run(["git", "-C", self.tree, "commit", "-qm", "state"], check=True, env=env)
+        self.assertEqual(self.read_approval().approver, "Sam 2026-12-07")
+
+    def test_refusals_leave_the_feature_byte_identical(self):
+        path = self.write_feature()
+        before = self.read_bytes(path)
+        out = self.approve_cli("nope")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no feature", out.stderr)
+        self.assertEqual(self.read_bytes(path), before)
+
+        bare = os.path.join(self.root, "bare")
+        os.makedirs(bare)
+        out = self.approve_cli("fast", extra_env={"AI_SDLC_STATE": bare})
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no state tree", out.stderr)
+        self.assertEqual(self.read_bytes(path), before)
+
+    def test_ambiguous_key_is_refused(self):
+        self.write_feature("fast")
+        self.write_feature("feature:fast")
+        with self.assertRaises(sdlc_issues.CliError) as caught:
+            sdlc_issues.resolve_tree_feature("feature:fast", self.tree)
+        self.assertIn("ambiguous", str(caught.exception))
+
+    def test_repo_flag_keeps_the_github_path_and_leaves_the_tree_alone(self):
+        path = self.write_feature()
+        before = self.read_bytes(path)
+        self.serve_feature(todo_feature(title="Fast path"))
+        out = self.run_cli(
+            "approve", "fast", "--yes", "--repo", "test/repo",
+            extra_env={"AI_SDLC_STATE": self.tree},
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(self.calls_for("issue", "edit")), 1)
+        self.assertEqual(self.read_bytes(path), before)
