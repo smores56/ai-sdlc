@@ -30,6 +30,8 @@ EXPECTS = ("present", "absent")
 DECISION_STATUSES = ("proposed", "accepted")
 FEATURE_STATUSES = ("proposed", "active", "review", "done", "abandoned")
 DESIGN_STATES = ("draft", "current", "retired")
+IDEA_STATUSES = ("open", "spiking", "parked", "answered")
+IDEA_NEXT = ("research", "spike", "prototype", "design")
 STATE_DIRS = ("principles", "designs", "decisions", "features", "dreams")
 
 
@@ -110,6 +112,8 @@ def sources(root):
     for group in _dirs(designs):
         found += [("design", p) for p in _md(group)]
     found += [("decision", p) for p in _md(os.path.join(root, "decisions"))]
+    for idea in _dirs(os.path.join(root, "ideas")):
+        found.append(("idea", os.path.join(idea, "idea.md")))
     for feature in _dirs(os.path.join(root, "features")):
         found.append(("feature", os.path.join(feature, "feature.md")))
         found += [("task", p) for p in _md(os.path.join(feature, "tasks"))]
@@ -229,13 +233,21 @@ def grace_hours(cfg):
 def design_age_hours(root, path):
     """Hours since the design's last commit; None when the state is not a repo."""
     out = git(root, "log", "-1", "--format=%ct", "--", os.path.relpath(path, root))
-    return None if out is None else (time.time() - int(out)) / 3600.0
+    if not out or not out.isdigit():
+        return None
+    return (time.time() - int(out)) / 3600.0
 
 
 def justified(node):
     """A decision names what it justifies: `design:x` or `design:x#C1`."""
     values = node.data.get("justifies")
     return [v for v in values if isinstance(v, str)] if isinstance(values, list) else []
+
+
+def section(body, title):
+    """The text under `## <title>`, or "" when the section is absent or empty."""
+    match = re.search(r"(?ms)^##\s+%s\s*$(.*?)(?=^##\s|\Z)" % re.escape(title), body)
+    return match.group(1).strip() if match else ""
 
 
 def claim_list(node):
@@ -410,6 +422,41 @@ def structural(root, cfg, nodes):
                         found.append(Finding("bad-frontmatter", "error",
                                              "lands.%s must be a list of strings" % key,
                                              node.path, node.id))
+        if node.kind == "idea":
+            if node.data.get("status") not in IDEA_STATUSES:
+                found.append(Finding("bad-status", "error", "unknown idea status %r"
+                                     % node.data.get("status"), node.path, node.id))
+            step = node.data.get("next")
+            if step is not None and step not in IDEA_NEXT:
+                found.append(Finding("bad-status", "error", "unknown next step %r" % step,
+                                     node.path, node.id))
+            expires = node.data.get("expires")
+            if expires is not None and not (isinstance(expires, str) and re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}", expires)):
+                found.append(Finding("bad-frontmatter", "error",
+                                     "expires must be YYYY-MM-DD", node.path, node.id))
+            becomes = node.data.get("becomes")
+            if becomes is not None and not (isinstance(becomes, list) and all(
+                    isinstance(item, str) for item in becomes)):
+                found.append(Finding("bad-frontmatter", "error",
+                                     "becomes must be a list of ids", node.path, node.id))
+                becomes = None
+            for ref in becomes or []:
+                if ref not in nodes:
+                    found.append(Finding("dangling-ref", "error",
+                                         "%s would become missing %s" % (node.id, ref),
+                                         node.path, node.id))
+            if not section(node.body, "Question"):
+                found.append(Finding("idea-unfalsifiable", "error",
+                                     "no `## Question` section", node.path, node.id))
+            if not section(node.body, "What would kill it"):
+                found.append(Finding("idea-unfalsifiable", "error",
+                                     "no `## What would kill it`: the idea cannot lose",
+                                     node.path, node.id))
+            if node.data.get("status") == "answered":
+                found.append(Finding("idea-prunable", "warn",
+                                     "answered: delete it, git keeps the record",
+                                     node.path, node.id))
         if node.kind == "task":
             dangling(nodes, found, node, "feature", "feature", "dangling-ref")
     return found
@@ -608,6 +655,20 @@ def dream(root, cfg, nodes):
                                  "done and landed: delete it, git keeps the record",
                                  feature.path, feature.id))
 
+    stale_days = int((cfg.get("dream") or {}).get("stale_days", 30))
+    today = datetime.date.today().isoformat()
+    for idea in [n for n in nodes.values() if n.kind == "idea"]:
+        age = design_age_hours(root, idea.path)
+        if age is not None and age > stale_days * 24:
+            found.append(Finding("idea-stale", "warn",
+                                 "untouched for %d days" % int(age / 24),
+                                 idea.path, idea.id))
+        expires = idea.data.get("expires")
+        if isinstance(expires, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", expires) \
+                and expires < today:
+            found.append(Finding("idea-expired", "warn",
+                                 "timebox ended %s" % expires, idea.path, idea.id))
+
     pinned = {ref for node in nodes.values() for ref in (node.data.get("principles") or {})}
     for principle in [n for n in nodes.values() if n.kind == "principle"]:
         if principle.id not in pinned:
@@ -769,6 +830,9 @@ def main(argv=None):
             if node.kind == "feature":
                 print("%-26s %-6s -> %s" % (node.id, node.data.get("status"),
                                             ", ".join(node.data.get("targets") or [])))
+            if node.kind == "idea":
+                print("%-26s %-8s next %s" % (node.id, node.data.get("status"),
+                                              node.data.get("next", "-")))
         return 0
     return 2
 

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 MODULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, MODULE_DIR)
@@ -60,6 +61,24 @@ targets = ["design:svc"]
 +++
 
 Delta.
+"""
+
+IDEA = """+++
+id = "idea:drill"
+title = "Automate the drill"
+status = "%(status)s"
+opened = "2026-12-06"
+next = "spike"
+%(extra)s
++++
+
+## Question
+
+Can a restore drill run unattended?
+
+## What would kill it
+
+The edge cannot reboot itself without a human.
 """
 
 C2 = """
@@ -251,6 +270,35 @@ check = { kind = "file", path = "" }
     def test_lands_entries_must_be_lists_of_strings(self):
         self.f.write_feature("active", 'lands = { claims = "design:svc#C1" }')
         self.assertIn("bad-frontmatter", self.f.codes())
+
+    def test_a_well_formed_idea_asserts_nothing_and_reports_nothing(self):
+        self.f.write_state("ideas/drill/idea.md", IDEA % {"status": "open", "extra": ""})
+        self.assertEqual(self.f.codes(), [])
+
+    def test_an_idea_without_a_losing_condition_is_an_error(self):
+        self.f.write_state("ideas/drill/idea.md",
+                           (IDEA % {"status": "open", "extra": ""}).replace(
+                               "## What would kill it", "## Notes"))
+        self.assertIn("idea-unfalsifiable", self.f.codes())
+
+    def test_an_answered_idea_is_prunable(self):
+        self.f.write_state("ideas/drill/idea.md", IDEA % {"status": "answered", "extra": ""})
+        self.assertIn("idea-prunable", self.f.codes())
+
+    def test_an_idea_can_only_become_something_that_exists(self):
+        self.f.write_state("ideas/drill/idea.md", IDEA % {
+            "status": "open", "extra": 'becomes = ["design:nope"]'})
+        self.assertIn("dangling-ref", self.f.codes())
+
+    def test_an_expired_idea_is_reported(self):
+        self.f.write_state("ideas/drill/idea.md", IDEA % {
+            "status": "open", "extra": 'expires = "2026-01-01"'})
+        self.assertIn("idea-expired", self.f.codes())
+
+    def test_an_untouched_idea_goes_stale(self):
+        self.f.write_state("ideas/drill/idea.md", IDEA % {"status": "open", "extra": ""})
+        with mock.patch("flow.design_age_hours", return_value=24 * 20000):
+            self.assertIn("idea-stale", self.f.codes())
 
     def test_broken_regex_is_a_finding_not_a_crash(self):
         self.f.extra = """
