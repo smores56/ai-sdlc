@@ -12,6 +12,7 @@ dependencies = []
 
 [project.scripts]
 ai-sdlc = "sdlc_issues:main"
+flow = "flow:main"
 
 [tool.setuptools]
-py-modules = ["sdlc_issues", "sdlc_graph", "sdlc_render"]
+py-modules = ["sdlc_issues", "sdlc_graph", "sdlc_render", "flow"]

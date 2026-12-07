@@ -89,6 +89,27 @@ gate where an unresolvable cross-repo pin is an error.
 
 The default registry directory is `registry/`; pass `--dir` to point anywhere.
 
+## File-state `flow`
+
+`flow.py` is the file-state companion to the issue registry. A private state
+checkout holds principles, designs, decisions and features in one git tree;
+`flow` reads that checkout and the code checkouts it names.
+
+```text
+flow status             # designs, claim counts, verified commits, features
+flow check              # structural: ids, refs, pins, check shapes
+flow verify [--stamp]   # run claims against the world; stamp passing designs
+flow dream [--message]  # reconcile; the pass edits in place, git is the audit
+```
+
+The model is four rules: a design is checkable claims over a declared
+`repo:glob` scope; a decision is history, deleted rather than superseded when it
+retires; a done feature must land claims in the design it targets; and a
+principle is content-addressed, so editing one drifts every projection that
+pinned it. `dream` adds the cross-time checks (scope drift since a verified
+commit, unlanded decisions, unlanded features, uncovered in-scope files) and
+names what the pass should prune.
+
 ## Skills
 
 `skills/` holds the generic agent phase skills: `research`,
