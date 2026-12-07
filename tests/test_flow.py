@@ -1,0 +1,388 @@
+"""Tests for the file-registry flow: check, verify, dream, stamp."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+MODULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, MODULE_DIR)
+
+import flow  # noqa: E402
+
+PRINCIPLE = """+++
+id = "principle:files"
+title = "Files are the record"
++++
+
+Body.
+"""
+
+DECISION = """+++
+id = "decision:use-files"
+title = "Use files"
+status = "accepted"
+date = "2026-12-01"
+affects = ["design:svc"]
+principles = { "principle:files" = "%(pin)s" }
++++
+
+Reason.
+"""
+
+DESIGN = """+++
+id = "design:svc"
+title = "Service"
+state = "current"
+scope = %(scope)s
+verified = { at = "2026-12-01", commits = %(commits)s }
+principles = { "principle:files" = "%(pin)s" }
+decisions = ["decision:use-files"]
+
+[[claims]]
+id = "C1"
+text = "The port is 8080"
+check = { kind = "grep", pattern = "8080", path = "code:app.py" }
+%(extra)s
++++
+
+The service.
+verified = { at = "body" }
+"""
+
+FEATURE = """+++
+id = "feature:fast"
+title = "Fast path"
+status = "active"
+opened = "2026-12-02"
+targets = ["design:svc"]
+%(lands)s
++++
+
+Delta.
+"""
+
+C2 = """
+[[claims]]
+id = "C2"
+text = "The fast path exists"
+check = { kind = "file", path = "code:app.py" }
+"""
+
+
+def git(repo, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", "-C", repo, *args], check=True, env=env,
+                          capture_output=True, text=True).stdout.strip()
+
+
+class Fixture:
+    """A state checkout plus code and api checkouts, one commit each."""
+
+    def __init__(self, scope='["code:**"]', repos=None):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = self.tmp.name
+        self.state = os.path.join(self.base, "state")
+        self.code = os.path.join(self.base, "code")
+        self.api = os.path.join(self.base, "api")
+        for repo in (self.code, self.api):
+            os.makedirs(repo)
+            with open(os.path.join(repo, "app.py"), "w") as handle:
+                handle.write("PORT = 8080\n")
+            git(repo, "init", "-q")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "baseline")
+        self.write_state("flow.toml",
+                         '[repos]\ncode = "../code"\napi = "../api"\n[dream]\nstale_days = 9999\n')
+        self.write_state("principles/files.md", PRINCIPLE)
+        self.pin = flow.blob(os.path.join(self.state, "principles", "files.md"))
+        self.write_state("decisions/use-files.md", DECISION % {"pin": self.pin})
+        self.commits = {"code": git(self.code, "rev-parse", "--short", "HEAD")}
+        self.extra = ""
+        self.scope = scope
+        self.write_design()
+        self.write_state("features/fast/feature.md", FEATURE % {"lands": ""})
+
+    def write_state(self, rel, text):
+        path = os.path.join(self.state, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def write_design(self, extra=None):
+        commits = "{ " + ", ".join('"%s" = "%s"' % (k, v)
+                                   for k, v in self.commits.items()) + " }"
+        self.write_state("designs/svc.md",
+                         DESIGN % {"scope": self.scope, "commits": commits,
+                                   "pin": self.pin, "extra": self.extra if extra is None
+                                   else extra})
+
+    def write_feature(self, status="active", lands=""):
+        self.write_state("features/fast/feature.md",
+                         (FEATURE % {"lands": lands}).replace(
+                             'status = "active"', 'status = "%s"' % status))
+
+    def commit(self, repo, text, message="change"):
+        with open(os.path.join(repo, "app.py"), "w") as handle:
+            handle.write(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", message)
+
+    @property
+    def cfg(self):
+        return flow.config(self.state)
+
+    def nodes(self):
+        return flow.load(self.state)[0]
+
+    def findings(self, nodes=None):
+        self.nodes_cache = nodes or self.nodes()
+        return flow.dream(self.state, self.cfg, self.nodes_cache)
+
+    def dream(self, nodes=None):
+        return self.findings(nodes)[0]
+
+    def codes(self, nodes=None):
+        return sorted({item.code for item in self.dream(nodes)})
+
+    def claims(self):
+        return flow.verify(self.state, self.cfg, self.nodes())
+
+    def stamp(self, found=None):
+        if found is None:
+            found = self.dream()
+        return flow.stamp(self.state, self.cfg, self.nodes(), self.claims(), found)
+
+    def close(self):
+        self.tmp.cleanup()
+
+
+class FlowTest(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.addCleanup(self.f.close)
+
+    # structure
+
+    def test_clean_fixture_reports_nothing_and_checks_every_claim(self):
+        self.assertEqual(self.f.codes(), [])
+        self.assertEqual(len(self.f.claims()), 1)
+        self.assertTrue(all(ok is True for _, _, ok, _ in self.f.claims()))
+
+    def test_design_without_scope_is_an_error(self):
+        self.f.scope = "[]"
+        self.f.write_design()
+        self.assertIn("design-unscoped", self.f.codes())
+
+    def test_design_without_claims_is_an_error(self):
+        text = DESIGN % {"scope": self.f.scope, "pin": self.f.pin,
+                         "commits": "{ " + '"code" = "%s" }' % self.f.commits["code"],
+                         "extra": ""}
+        head, _, rest = text.partition("[[claims]]")
+        body = "+++" + rest.split("+++", 2)[-1]
+        self.f.write_state("designs/svc.md", head + body)
+        self.assertIn("design-claimless", self.f.codes())
+
+    def test_duplicate_claim_id_is_an_error(self):
+        self.f.extra = C2.replace('"C2"', '"C1"')
+        self.f.write_design()
+        self.assertIn("duplicate-claim", self.f.codes())
+
+    def test_expect_must_be_present_or_absent(self):
+        self.f.extra = """
+[[claims]]
+id = "C3"
+text = "odd expectation"
+check = { kind = "grep", pattern = "8080", expect = "Present", path = "code:app.py" }
+"""
+        self.f.write_design()
+        self.assertIn("claim-uncheckable", self.f.codes())
+
+    def test_claim_path_must_not_be_empty(self):
+        self.f.extra = """
+[[claims]]
+id = "C3"
+text = "no path"
+check = { kind = "file", path = "" }
+"""
+        self.f.write_design()
+        self.assertIn("claim-uncheckable", self.f.codes())
+
+    def test_broken_regex_is_a_finding_not_a_crash(self):
+        self.f.extra = """
+[[claims]]
+id = "C3"
+text = "bad regex"
+check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
+"""
+        self.f.write_design()
+        self.assertIn("claim-uncheckable", self.f.codes())
+
+    def test_unknown_scope_repo_is_an_error(self):
+        self.f.scope = '["cdoe:**"]'
+        self.f.write_design()
+        self.assertIn("scope-repo-unknown", self.f.codes())
+
+    def test_pin_drifts_when_the_principle_changes(self):
+        self.f.write_state("principles/files.md", PRINCIPLE + "\nMore.\n")
+        self.assertIn("pin-drift", self.f.codes())
+
+    # drift
+
+    def test_claim_false_when_the_world_moves(self):
+        self.f.commit(self.f.code, "PORT = 9090\n")
+        self.assertIn("claim-false", self.f.codes())
+
+    def test_scope_drift_after_a_commit(self):
+        self.f.commit(self.f.code, "PORT = 8080\n# touch\n")
+        self.assertIn("scope-drift", self.f.codes())
+
+    def test_untracked_in_scope_file_is_drift(self):
+        with open(os.path.join(self.f.code, "deploy.yml"), "w") as handle:
+            handle.write("port: 8080\n")
+        self.assertIn("scope-drift", self.f.codes())
+
+    def test_uncovered_file_covers_the_whole_scope(self):
+        os.makedirs(os.path.join(self.f.code, "sub"))
+        with open(os.path.join(self.f.code, "sub", "x.py"), "w") as handle:
+            handle.write("X = 1\n")
+        git(self.f.code, "add", "-A")
+        git(self.f.code, "commit", "-qm", "add")
+        self.assertIn("uncovered-file", self.f.codes())
+
+    def test_unknown_verified_commit_is_an_error(self):
+        self.f.commits = {"code": "deadbeefdeadbeef"}
+        self.f.write_design()
+        self.assertIn("verified-commit-unknown", self.f.codes())
+
+    def test_second_repo_without_a_commit_is_reported(self):
+        import shutil
+        shutil.rmtree(os.path.join(self.f.api, ".git"))
+        self.f.scope = '["code:**", "api:**"]'
+        self.f.write_design()
+        self.assertIn("repo-unverified", self.f.codes())
+        stamped, why = self.f.stamp()
+        self.assertEqual(stamped, [])
+        self.assertTrue(any("api" in reason for reason in why), why)
+
+    def test_home_scope_ignores_the_state_tree(self):
+        git(self.f.state, "init", "-q")
+        git(self.f.state, "add", "-A")
+        git(self.f.state, "commit", "-qm", "state")
+        self.f.commits = {"home": git(self.f.state, "rev-parse", "--short", "HEAD")}
+        self.f.scope = '["**"]'
+        self.f.write_design()
+        self.f.write_state("decisions/other.md", "+++\nid = \"decision:other\"\ntitle = \"o\"\n"
+                           "status = \"proposed\"\n+++\n\nbody\n")
+        git(self.f.state, "add", "-A")
+        git(self.f.state, "commit", "-qm", "state edit")
+        self.assertNotIn("scope-drift", self.f.codes())
+
+    # decisions and features
+
+    def test_accepted_decision_without_affects_is_warned(self):
+        self.f.write_state("decisions/use-files.md", (DECISION % {"pin": self.f.pin}).replace(
+            'affects = ["design:svc"]\n', ""))
+        self.assertIn("decision-unscoped", self.f.codes())
+
+    def test_uncited_accepted_decision_is_unlanded(self):
+        nodes = self.f.nodes()
+        nodes["design:svc"].data["decisions"] = []
+        self.assertIn("decision-unlanded", self.f.codes(nodes))
+
+    def test_done_feature_with_a_missing_claim_is_unlanded(self):
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        codes = self.f.codes()
+        self.assertIn("feature-done-unlanded", codes)
+        self.assertNotIn("feature-prunable", codes)
+
+    def test_empty_lands_never_counts_as_landed(self):
+        self.f.write_feature("done", 'lands = { claims = [] }')
+        codes = self.f.codes()
+        self.assertIn("feature-done-unlanded", codes)
+        self.assertNotIn("feature-prunable", codes)
+
+    def test_landed_done_feature_is_prunable(self):
+        self.f.extra = C2
+        self.f.write_design()
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        codes = self.f.codes()
+        self.assertIn("feature-prunable", codes)
+        self.assertNotIn("feature-done-unlanded", codes)
+
+    def test_prunable_requires_the_landed_claim_to_hold(self):
+        self.f.extra = """
+[[claims]]
+id = "C2"
+text = "The fast path exists"
+check = { kind = "file", path = "code:fast.py" }
+"""
+        self.f.write_design()
+        with open(os.path.join(self.f.code, "fast.py"), "w") as handle:
+            handle.write("FAST = 1\n")
+        git(self.f.code, "add", "-A")
+        git(self.f.code, "commit", "-qm", "fast")
+        self.f.commits = {"code": git(self.f.code, "rev-parse", "--short", "HEAD")}
+        self.f.write_design()
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        os.remove(os.path.join(self.f.code, "fast.py"))
+        git(self.f.code, "add", "-A")
+        git(self.f.code, "commit", "-qm", "drop fast")
+        codes = self.f.codes()
+        self.assertIn("feature-done-unlanded", codes)
+        self.assertIn("claim-false", codes)
+        self.assertNotIn("feature-prunable", codes)
+
+    # stamping
+
+    def test_stamp_records_the_commit_and_clears_scope_drift(self):
+        self.f.commit(self.f.code, "PORT = 9090\n")
+        head = git(self.f.code, "rev-parse", "--short", "HEAD")
+        commits = "{ " + ", ".join('"%s" = "%s"' % (k, v)
+                                   for k, v in self.f.commits.items()) + " }"
+        self.f.write_state("designs/svc.md",
+                           (DESIGN % {"scope": self.f.scope, "pin": self.f.pin,
+                                      "commits": commits, "extra": ""}).replace(
+                               'pattern = "8080"', 'pattern = "9090"'))
+        self.assertIn("scope-drift", self.f.codes())
+        stamped, why = self.f.stamp()
+        self.assertEqual((stamped, why), (["design:svc"], []))
+        self.assertNotIn("scope-drift", self.f.codes())
+        with open(os.path.join(self.f.state, "designs", "svc.md")) as handle:
+            self.assertIn(head, handle.read())
+
+    def test_stamp_inserts_verified_and_leaves_the_body_alone(self):
+        path = os.path.join(self.f.state, "designs", "svc.md")
+        with open(path) as handle:
+            text = handle.read()
+        text = text.replace('verified = { at = "2026-12-01", commits = %s }\n'
+                            % ("{ " + '"code" = "%s" }' % self.f.commits["code"]), "")
+        self.f.write_state("designs/svc.md", text)
+        stamped, why = self.f.stamp()
+        self.assertEqual(stamped, ["design:svc"], why)
+        with open(path) as handle:
+            written = handle.read()
+        self.assertIn('verified = { at = "body" }', written)
+        self.assertEqual(written.count("verified = {"), 2)
+
+    def test_stamp_refuses_when_a_structural_error_exists(self):
+        self.f.scope = '["cdoe:**"]'
+        self.f.write_design()
+        stamped, why = self.f.stamp()
+        self.assertEqual(stamped, [])
+        self.assertTrue(any("refused" in reason for reason in why))
+
+    def test_verify_exit_is_nonzero_when_the_frontmatter_is_broken(self):
+        self.f.write_state("designs/broken.md", "no fence here\n")
+        self.assertEqual(flow.main(["--root", self.f.state, "verify"]), 1)
+
+    def test_empty_state_exits_nonzero(self):
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.assertEqual(flow.main(["--root", empty.name, "check"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
