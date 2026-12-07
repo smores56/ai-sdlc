@@ -20,6 +20,8 @@ import tempfile
 from collections import namedtuple
 from contextlib import redirect_stderr, redirect_stdout
 
+import flow
+
 DEFAULT_REGISTRY_DIR = "registry"
 PAGE_SIZE = 100
 HASH_RE = re.compile(r"(?m)^[ \t]*Approved design sha256:([0-9a-f]{64})[ \t]*$")
@@ -362,23 +364,31 @@ def http_error_detail(exc):
     return message or raw[:500] or "HTTP %d" % exc.code
 
 
-def edit_message():
-    editor = (
+def editor_command():
+    return shlex.split(
         os.environ.get("GIT_EDITOR")
         or os.environ.get("VISUAL")
         or os.environ.get("EDITOR")
         or "vi"
     )
+
+
+def open_editor(path):
+    editor = editor_command()
+    try:
+        proc = subprocess.run(editor + [path])
+    except FileNotFoundError:
+        raise CliError("editor not found on PATH: %s" % " ".join(editor))
+    if proc.returncode != 0:
+        raise CliError("editor exited %d" % proc.returncode)
+
+
+def edit_message():
     with tempfile.TemporaryDirectory(prefix="sdlc-comment-") as tmp:
         path = os.path.join(tmp, "comment.md")
         with open(path, "w"):
             pass
-        try:
-            proc = subprocess.run(shlex.split(editor) + [path])
-        except FileNotFoundError:
-            raise CliError("editor not found on PATH: %s" % editor)
-        if proc.returncode != 0:
-            raise CliError("editor exited %d" % proc.returncode)
+        open_editor(path)
         with open(path) as fh:
             return fh.read().rstrip()
 
@@ -1996,6 +2006,258 @@ def tui_lookup(features, number):
     return None, None
 
 
+# --- state-tree dashboard (read-only) ----------------------------------------
+
+TUI_STATE_TERMINAL = ("done", "abandoned")
+
+
+def tui_is_state(state):
+    return os.path.isfile(os.path.join(state, "state.json"))
+
+
+def parse_tui_state_mode(text):
+    view, separator, raw = (text or "").strip().partition(":")
+    if view == "tasks" and separator and raw and raw.isascii():
+        return TuiMode("tasks", raw)
+    return TuiMode("features", None)
+
+
+def format_tui_state_mode(mode):
+    return "features" if mode.view == "features" else "tasks:%s" % mode.feature
+
+
+def tui_state_build(root):
+    nodes, _ = flow.load(root)
+    tasks = {}
+    for node in nodes.values():
+        if node.kind == "task" and isinstance(node.data.get("feature"), str):
+            tasks.setdefault(node.data["feature"], []).append(node)
+    features = []
+    for node in sorted((item for item in nodes.values() if item.kind == "feature"),
+                       key=lambda item: item.id):
+        features.append({
+            "id": node.id,
+            "title": node.data.get("title") or "",
+            "status": node.data.get("status") or "",
+            "targets": [ref for ref in (node.data.get("targets") or [])
+                        if isinstance(ref, str)],
+            "principles": {
+                ref: pin for ref, pin in (node.data.get("principles") or {}).items()
+                if isinstance(ref, str) and isinstance(pin, str)
+            },
+            "body": node.body,
+            "path": node.path,
+            "tasks": [{
+                "id": task.id,
+                "title": task.data.get("title") or "",
+                "status": task.data.get("status") or "",
+                "blocked_by": [ref for ref in (task.data.get("blocked_by") or [])
+                               if isinstance(ref, str)],
+                "body": task.body,
+                "path": task.path,
+            } for task in sorted(tasks.get(node.id, []), key=lambda item: item.path)],
+        })
+    return {"root": root, "features": features}
+
+
+def tui_state_load(state):
+    try:
+        snapshot = json.loads(tui_read(state, "state.json"))
+    except (OSError, ValueError):
+        return {"root": "", "features": []}
+    return snapshot if isinstance(snapshot, dict) else {"root": "", "features": []}
+
+
+def tui_state_tasks(snapshot):
+    return {task["id"]: task for feature in snapshot.get("features") or []
+            for task in feature.get("tasks") or []}
+
+
+def tui_state_lookup(snapshot, key):
+    for feature in snapshot.get("features") or []:
+        if key == feature.get("id"):
+            return feature, None
+        for task in feature.get("tasks") or []:
+            if key == task.get("id"):
+                return feature, task
+    return None, None
+
+
+def tui_state_task_status(task, tasks_by_id):
+    status = task.get("status") or "proposed"
+    if status not in TUI_STATE_TERMINAL:
+        for ref in task.get("blocked_by") or []:
+            if (tasks_by_id.get(ref) or {}).get("status") not in TUI_STATE_TERMINAL:
+                return "blocked"
+    return status
+
+
+def tui_state_feature_row(feature, tasks_by_id):
+    tasks = feature.get("tasks") or []
+    done = sum(1 for task in tasks
+               if tui_state_task_status(task, tasks_by_id) == "done")
+    targets = len(feature.get("targets") or [])
+    return "%s\t[%s] %s  %s · %d/%d done · %d target%s" % (
+        feature["id"], feature.get("status") or "?", feature["id"],
+        one_line(feature.get("title") or ""), done, len(tasks), targets,
+        "" if targets == 1 else "s",
+    )
+
+
+def tui_state_task_row(task, tasks_by_id):
+    status = tui_state_task_status(task, tasks_by_id)
+    blockers = task.get("blocked_by") or []
+    suffix = "  <- %s" % ", ".join(blockers) if status == "blocked" and blockers else ""
+    return "%s\t[%s] %s  %s%s" % (
+        task["id"], status, task["id"], one_line(task.get("title") or ""), suffix,
+    )
+
+
+def tui_state_rows(state):
+    snapshot = tui_state_load(state)
+    mode = parse_tui_state_mode(tui_read_or(state, "mode"))
+    tasks_by_id = tui_state_tasks(snapshot)
+    if mode.view == "features":
+        return [tui_state_feature_row(feature, tasks_by_id)
+                for feature in snapshot.get("features") or []]
+    feature, _ = tui_state_lookup(snapshot, mode.feature)
+    if feature is None:
+        return []
+    return [tui_state_task_row(task, tasks_by_id)
+            for task in feature.get("tasks") or []]
+
+
+def tui_state_task_preview(feature, task, tasks_by_id):
+    lines = [
+        task["id"],
+        "status=%s" % tui_state_task_status(task, tasks_by_id),
+        "feature=%s" % feature["id"],
+    ]
+    blockers = task.get("blocked_by") or []
+    if blockers:
+        lines.append("blocked_by=%s" % ", ".join(blockers))
+    if task.get("body"):
+        lines.append("")
+        lines += [clean(line) for line in task["body"].splitlines()]
+    return "\n".join(lines)
+
+
+def tui_state_feature_preview(feature, tasks_by_id):
+    targets = feature.get("targets") or []
+    principles = feature.get("principles") or {}
+    lines = [
+        feature["id"],
+        "status=%s" % (feature.get("status") or "?"),
+        "targets=%s" % (", ".join(targets) or "-"),
+    ]
+    if principles:
+        lines.append("principles:")
+        lines += ["  %s = %s" % (ref, principles[ref]) for ref in sorted(principles)]
+    else:
+        lines.append("principles=-")
+    for title in ("Intent", "Delta"):
+        text = flow.section(feature.get("body") or "", title)
+        if not text:
+            continue
+        lines += ["", "── %s ──" % title]
+        lines += [clean(line) for line in text.splitlines()]
+    return "\n".join(lines)
+
+
+def tui_state_preview(state, key):
+    snapshot = tui_state_load(state)
+    feature, task = tui_state_lookup(snapshot, key)
+    if feature is None:
+        return "(not in the state tree; ctrl-r to refresh)"
+    tasks_by_id = tui_state_tasks(snapshot)
+    if task is None:
+        return tui_state_feature_preview(feature, tasks_by_id)
+    return tui_state_task_preview(feature, task, tasks_by_id)
+
+
+def tui_state_header(state):
+    error = one_line(tui_read_or(state, "error").strip())
+    prefix = "! %s\n" % error if error else ""
+    snapshot = tui_state_load(state)
+    root = one_line(snapshot.get("root") or "")
+    mode = parse_tui_state_mode(tui_read_or(state, "mode"))
+    if mode.view == "features":
+        return (prefix + "sdlc state · read-only · %s\n"
+                "enter:open esc:quit ctrl-r:refresh" % root)
+    feature, _ = tui_state_lookup(snapshot, mode.feature)
+    name = one_line(feature["id"] if feature else mode.feature or "")
+    return (prefix + "sdlc state · read-only · %s · %s\n"
+            "enter:open esc:back ctrl-r:refresh" % (root, name))
+
+
+def tui_state_bindings(state):
+    reload = tui_reload(state)
+    return [
+        "enter:execute(%s {1})+%s+pos(1)" % (tui_command("key", "enter"), reload),
+        "esc:transform(%s)" % tui_command("escape"),
+        "ctrl-r:execute-silent(%s)+%s" % (tui_command("key", "refresh"), reload),
+    ]
+
+
+def tui_state_escape(state):
+    if parse_tui_state_mode(tui_read_or(state, "mode")).view == "features":
+        return "abort"
+    return "execute-silent(%s)+%s" % (tui_command("key", "back"), tui_reload(state))
+
+
+def tui_state_refresh(state):
+    root = tui_state_load(state).get("root") or ""
+    if not root or not flow.is_state_tree(root):
+        tui_write(state, "error", "no state tree at %s" % (root or "(unknown)"))
+        return False
+    try:
+        tui_write(state, "state.json", json.dumps(tui_state_build(root)))
+    except OSError as exc:
+        tui_write(state, "error", one_line(str(exc)))
+        return False
+    tui_write(state, "error", "")
+    return True
+
+
+def tui_state_open(snapshot, task):
+    root = snapshot.get("root") or ""
+    path = task.get("path") or ""
+    if not path or not root:
+        raise CliError("%s has no file in the state tree; ctrl-r to refresh"
+                       % task.get("id"))
+    real_root = os.path.realpath(root)
+    if os.path.commonpath([real_root, os.path.realpath(path)]) != real_root:
+        raise CliError("refusing to open %r outside the state tree" % path)
+    open_editor(path)
+
+
+def tui_state_key(state, action, value=None):
+    mode = parse_tui_state_mode(tui_read_or(state, "mode"))
+    snapshot = tui_state_load(state)
+    if action == "back":
+        tui_write(state, "mode", format_tui_state_mode(TuiMode("features", None)))
+        tui_write_list(state)
+        return 0
+    if action == "refresh":
+        if tui_state_refresh(state):
+            tui_write_list(state)
+            return 0
+        return 1
+    if action == "enter":
+        feature, task = tui_state_lookup(snapshot, value)
+        if feature is None:
+            return 0
+        if task is not None:
+            tui_state_open(snapshot, task)
+            return 0
+        if mode.view == "features":
+            tui_write(state, "mode",
+                      format_tui_state_mode(TuiMode("tasks", feature["id"])))
+            tui_write_list(state)
+        return 0
+    raise CliError("state mode is read-only; unknown tui action: %s" % action)
+
+
 def tui_feature_row(feature):
     tasks = node_list(feature.get("subIssues"))
     open_count, ready, blocked = task_counts(tasks)
@@ -2016,6 +2278,8 @@ def tui_task_row(task):
 
 
 def tui_rows(state):
+    if tui_is_state(state):
+        return tui_state_rows(state)
     features = tui_load(state)
     mode = parse_tui_mode(tui_read_or(state, "mode"))
     if mode.view == "features":
@@ -2033,6 +2297,8 @@ def tui_write_list(state):
 
 
 def tui_header(state):
+    if tui_is_state(state):
+        return tui_state_header(state)
     error = one_line(tui_read_or(state, "error").strip())
     prefix = "! %s\n" % error if error else ""
     mode = parse_tui_mode(tui_read_or(state, "mode"))
@@ -2075,6 +2341,8 @@ def tui_feature_preview(feature):
 
 
 def tui_preview(state, number):
+    if tui_is_state(state):
+        return tui_state_preview(state, number)
     feature, task = tui_lookup(tui_load(state), number)
     if feature is None:
         return "(not in the current snapshot; ctrl-r to refresh)"
@@ -2092,6 +2360,8 @@ def tui_reload(state):
 
 
 def tui_bindings(state):
+    if tui_is_state(state):
+        return tui_state_bindings(state)
     reload = tui_reload(state)
     bindings = [
         "enter:execute-silent(%s {1})+%s+pos(1)" % (tui_command("key", "enter"), reload),
@@ -2109,12 +2379,16 @@ def tui_bindings(state):
 
 
 def tui_escape(state):
+    if tui_is_state(state):
+        return tui_state_escape(state)
     if parse_tui_mode(tui_read_or(state, "mode")).view == "features":
         return "abort"
     return "execute-silent(%s)+%s" % (tui_command("key", "back"), tui_reload(state))
 
 
 def tui_refresh(state):
+    if tui_is_state(state):
+        return tui_state_refresh(state)
     try:
         tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
     except CliError as exc:
@@ -2181,6 +2455,8 @@ def open_issue(state, number):
 
 
 def tui_key(state, action, value=None):
+    if tui_is_state(state):
+        return tui_state_key(state, action, value)
     mode = parse_tui_mode(tui_read_or(state, "mode"))
     if action == "back":
         tui_write(state, "mode", format_tui_mode(TuiMode("features", None)))
@@ -2261,6 +2537,12 @@ def tui_state_from_env():
     return state
 
 
+def tui_state_root(path=None):
+    start = os.path.abspath(path) if path else os.getcwd()
+    root, _ = flow.state_root(start)
+    return root
+
+
 def cmd_tui(args):
     if args.repo:
         os.environ["SDLC_REPO"] = args.repo
@@ -2277,8 +2559,16 @@ def cmd_tui(args):
         base = runtime if runtime and os.path.isdir(runtime) else None
         state = tempfile.mkdtemp(prefix="sdlc-tui-", dir=base)
     os.environ["SDLC_TUI_STATE"] = state
+    root = tui_state_root(getattr(args, "state", None))
     try:
-        tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
+        if root is not None:
+            tui_write(state, "state.json", json.dumps(tui_state_build(root)))
+        else:
+            try:
+                os.unlink(os.path.join(state, "state.json"))
+            except FileNotFoundError:
+                pass
+            tui_write(state, "snap.json", json.dumps(tui_snapshot(registry_repo())))
         tui_write(state, "error", "")
         tui_write(state, "mode", format_tui_mode(TuiMode("features", None)))
         rows = tui_write_list(state)
@@ -2411,6 +2701,8 @@ def build_parser():
 
     p = sub.add_parser("tui", help="open the persistent fzf dashboard")
     p.add_argument("--repo", help="registry repo (default $SDLC_REPO)")
+    p.add_argument("--state", metavar="PATH",
+                   help="state checkout (default: resolve from the working directory)")
     p.set_defaults(fn=cmd_tui)
 
     p = sub.add_parser("review", help="review a feature body in revdiff and post the notes")
