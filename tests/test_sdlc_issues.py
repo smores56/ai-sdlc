@@ -1783,6 +1783,19 @@ class TreeApprovalTest(GhTest):
         _, feature = sdlc_issues.resolve_tree_feature(slug, self.tree)
         return sdlc_issues.tree_approval_state(feature)
 
+    def write_task(self, slug, status):
+        text = (
+            '+++\n'
+            'id = "task:%s"\n'
+            'title = "Task %s"\n'
+            'status = "%s"\n'
+            'feature = "feature:fast"\n'
+            '+++\n\n'
+            'Verify: `sdlc next` exits 0.\n'
+            % (slug, slug, status)
+        )
+        return self.write_tree("features/fast/tasks/%s.md" % slug, text)
+
     def test_approve_writes_a_record_the_reader_calls_approved(self):
         path = self.write_feature()
         out = self.approve_cli()
@@ -1794,6 +1807,35 @@ class TreeApprovalTest(GhTest):
         approval = self.read_approval()
         self.assertEqual(approval.state, "approved")
         self.assertIsNone(approval.approver)
+
+    def test_an_approval_table_is_a_cli_error_and_leaves_the_file_unchanged(self):
+        path = self.write_feature(extra="[approval]\nvalue = 1\n")
+        before = self.read_bytes(path)
+        out = self.approve_cli()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(path, out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(self.read_bytes(path), before)
+
+    def test_approve_releases_proposed_tasks_and_leaves_a_done_task(self):
+        self.write_feature()
+        proposed = [self.write_task("a", "proposed"), self.write_task("b", "proposed")]
+        done = self.write_task("c", "done")
+        out = self.approve_cli()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("released 2 task(s)", out.stdout)
+        for path in proposed:
+            data, _ = flow.parse(path)
+            self.assertEqual(data["status"], "todo")
+        data, _ = flow.parse(done)
+        self.assertEqual(data["status"], "done")
+
+    def test_approve_says_it_wrote_the_tree(self):
+        self.write_feature()
+        out = self.approve_cli()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("approved feature:fast at ", out.stdout)
+        self.assertIn("(tree; pass --repo for the GitHub issue)", out.stdout)
 
     def test_reader_reports_missing_without_a_record(self):
         self.write_feature()
@@ -1887,19 +1929,19 @@ class TreeReadTest(GhTest):
             fh.write(text)
         return path
 
-    def write_feature(self, slug, title, approved=True):
+    def write_feature(self, slug, title, approved=True, status="active"):
         approval = 'approval = { at = "2026-12-06T10:00:00+00:00" }\n' if approved else ""
         text = (
             '+++\n'
             'id = "feature:%s"\n'
             'title = "%s"\n'
-            'status = "active"\n'
+            'status = "%s"\n'
             'targets = ["design:state-system"]\n'
             '%s'
             '+++\n\n'
             '## Delta\n\nDo the thing.\n\n'
             '## Acceptance criteria\n\n- [ ] `sdlc next` prints a task.\n'
-            % (slug, title, approval)
+            % (slug, title, status, approval)
         )
         return self.write_tree("features/%s/feature.md" % slug, text)
 
@@ -1943,13 +1985,15 @@ class TreeReadTest(GhTest):
             ],
         )
 
-    def test_list_path_prints_each_feature_file(self):
+    def test_list_path_rows_match_the_github_shape(self):
         out = self.tree_cli("list", "--format", "path")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(
-            out.stdout.strip().splitlines(),
-            [self.alpha_path, self.fast_path, self.unapproved_path],
-        )
+        rows = [line.split("\t") for line in out.stdout.strip().splitlines()]
+        self.assertEqual(rows, [
+            ["feature:alpha", "Alpha feature", "active", self.alpha_path],
+            ["feature:fast", "Fast path", "active", self.fast_path],
+            ["feature:unapproved", "Unapproved feature", "active", self.unapproved_path],
+        ])
 
     def test_list_json_rows_carry_id_and_null_github_fields(self):
         out = self.tree_cli("list", "--format", "json")
@@ -2018,6 +2062,16 @@ class TreeReadTest(GhTest):
         self.assertEqual(
             out.stdout.strip(),
             "task:build [todo] Build it  (feature feature:fast)",
+        )
+
+    def test_next_without_a_key_skips_a_done_feature(self):
+        self.write_feature("aaa-done", "Done feature", status="done")
+        self.write_task("aaa-done", "01-open", "done-open", "Done open", "todo")
+        out = self.tree_cli("next")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(
+            out.stdout.strip(),
+            "task:alpha-build [todo] Alpha build  (feature feature:alpha)",
         )
 
     def test_next_without_a_key_takes_the_first_approved_feature_by_id(self):

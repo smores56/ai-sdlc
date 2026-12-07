@@ -523,6 +523,20 @@ Delta.
         self.assertEqual(cycles[0].path,
                          os.path.join(self.f.state, "features/fast/tasks/a.md"))
 
+    def test_task_feature_must_name_a_feature(self):
+        self.f.write_task("one", status="todo")
+        self.f.write_task("two", status="todo")
+        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
+        with open(path) as handle:
+            text = handle.read()
+        self.f.write_state("features/fast/tasks/one.md",
+                           text.replace('feature = "feature:fast"',
+                                        'feature = "task:two"'))
+        refs = [item for item in self.f.dream() if item.code == "dangling-ref"]
+        self.assertEqual([item.path for item in refs], [path])
+        self.assertIn("task:one names task:two, which is a task, not a feature",
+                      refs[0].message)
+
     def test_task_with_a_resolvable_blocker_reports_nothing(self):
         self.f.write_task("one", status="todo", blocked='["task:two"]')
         self.f.write_task("two", status="done")

@@ -1431,7 +1431,12 @@ def cmd_list(args):
         )
         if args.format == "path":
             for feature in features:
-                print(feature.path)
+                print("\t".join([
+                    feature.id,
+                    one_line(feature.data.get("title") or ""),
+                    feature.data.get("status") or "?",
+                    clean(feature.path),
+                ]))
             return
         if args.format == "json":
             rows = []
@@ -1654,7 +1659,9 @@ def cmd_next(args):
             _, feature = resolve_tree_feature(args.feature, root)
         else:
             features = sorted(
-                (node for node in nodes.values() if node.kind == "feature"),
+                (node for node in nodes.values()
+                 if node.kind == "feature"
+                 and node.data.get("status") in ("proposed", "active")),
                 key=lambda node: node.id,
             )
             if not features:
@@ -1755,13 +1762,27 @@ def cmd_next(args):
     raise CliError("no ready tasks for #%d: no task is status:todo" % feature["number"])
 
 
-def approve_tree(feature, yes):
+def approve_tree(feature, yes, root=None):
     prompt = "approve %s" % feature.id
     if not yes and not confirm(prompt):
         raise CliError("not approved")
     at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
-    flow.set_approval(feature.path, at)
-    print("approved %s at %s" % (feature.id, at))
+    try:
+        flow.set_approval(feature.path, at)
+    except (flow.FrontmatterError, OSError) as exc:
+        raise CliError("cannot approve %s: %s" % (feature.path, exc))
+    root = tree_root() if root is None else root
+    released = 0
+    for task in tree_feature_tasks(feature, flow.load(root)[0]):
+        if task.data.get("status") != "proposed":
+            continue
+        try:
+            flow.set_task_status(task.path, "todo")
+        except (flow.FrontmatterError, OSError) as exc:
+            raise CliError("cannot release %s: %s" % (task.path, exc))
+        released += 1
+    print("approved %s at %s (tree; pass --repo for the GitHub issue)" % (feature.id, at))
+    print("released %d task(s)" % released)
 
 
 def cmd_approve(args):
@@ -1771,7 +1792,7 @@ def cmd_approve(args):
         root = tree_root()
         if not args.feature:
             raise CliError("approve needs a feature; pass --repo for the GitHub path")
-        approve_tree(resolve_tree_feature(args.feature, root)[1], args.yes)
+        approve_tree(resolve_tree_feature(args.feature, root)[1], args.yes, root)
         return
     repo = args.repo
     feature = next_feature(repo, args.feature)
@@ -2641,7 +2662,13 @@ def build_parser():
     p = sub.add_parser("list", help="list features")
     p.add_argument("--all", action="store_true", help="include closed, done, and canceled")
     p.add_argument("--repo", help="registry repo (default $SDLC_REPO)")
-    p.add_argument("--format", choices=("human", "path", "json"), default="human")
+    p.add_argument(
+        "--format",
+        choices=("human", "path", "json"),
+        default="human",
+        help="output format; path is tab-separated id, title, status, location "
+             "(repo on GitHub, file path in the tree)",
+    )
     p.set_defaults(fn=cmd_list)
 
     p = sub.add_parser("show", help="print a feature body and comments")

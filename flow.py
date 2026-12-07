@@ -272,15 +272,32 @@ def commit_exists(repo, sha):
     return git(repo, "rev-parse", "--verify", "--quiet", "%s^{commit}" % sha) is not None
 
 
-def refs(node, kind, field):
-    return [v for v in (node.data.get(field) or []) if isinstance(v, str) and v.startswith(kind + ":")]
+def refs(node, field):
+    values = node.data.get(field)
+    if isinstance(values, str):
+        return [values] if values else []
+    if isinstance(values, list):
+        return [value for value in values if isinstance(value, str) and value]
+    return []
+
+
+def article(word):
+    return "an" if word[:1].lower() in "aeiou" else "a"
 
 
 def dangling(nodes, found, node, kind, field, code, level="error"):
-    for ref in refs(node, kind, field):
-        if ref not in nodes:
+    for ref in refs(node, field):
+        target = nodes.get(ref)
+        if target is None:
             found.append(Finding(code, level, "%s names missing %s" % (node.id, ref),
                                  node.path, node.id))
+        elif target.kind != kind:
+            found.append(Finding(
+                code, level,
+                "%s names %s, which is %s %s, not %s %s"
+                % (node.id, ref, article(target.kind), target.kind,
+                   article(kind), kind),
+                node.path, node.id))
 
 
 def blocker_cycles(nodes):
@@ -610,11 +627,6 @@ def structural(root, cfg, nodes):
                                          node.path, node.id))
                 else:
                     dangling(nodes, found, node, "task", "blocked_by", "dangling-ref")
-                    for ref in blocked:
-                        if not ref.startswith("task:"):
-                            found.append(Finding("dangling-ref", "error",
-                                                 "%s names missing %s" % (node.id, ref),
-                                                 node.path, node.id))
     for cycle in blocker_cycles(nodes):
         head = nodes[cycle[0]]
         found.append(Finding("blocker-cycle", "error",
@@ -894,6 +906,31 @@ def set_approval(path, at):
     data, _ = parse_lines(lines)
     if not isinstance(data.get("approval"), dict) or data["approval"] != {"at": at}:
         raise FrontmatterError("%s: approval did not land at the top level" % path)
+    directory = os.path.dirname(path)
+    handle, temp = tempfile.mkstemp(dir=directory, prefix=".flow-")
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n")
+    os.replace(temp, path)
+    return True
+
+
+def set_task_status(path, status):
+    """Rewrite only the top-level `status` line, atomically, then re-check it."""
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    end = fence_end(lines)
+    if end is None:
+        raise FrontmatterError("%s: no closing fence" % path)
+    line = 'status = "%s"' % status
+    index = next((i for i in range(1, end) if lines[i].startswith("status")), None)
+    if index is None:
+        index = next((i for i in range(1, end) if lines[i].lstrip().startswith("[")), end)
+        lines.insert(index, line)
+    else:
+        lines[index] = line
+    data, _ = parse_lines(lines)
+    if data.get("status") != status:
+        raise FrontmatterError("%s: status did not land at the top level" % path)
     directory = os.path.dirname(path)
     handle, temp = tempfile.mkstemp(dir=directory, prefix=".flow-")
     with os.fdopen(handle, "w", encoding="utf-8") as out:
