@@ -128,10 +128,10 @@ A claim that fails on a design that has never been verified is `claim-pending`
 
 ## Skills
 
-`skills/` holds the generic agent phase skills: `research`,
+`skills/` holds the agent phase skills: `sdlc`, `research`,
 `design-brainstorm`, `grill-me`, `review`, `test-driven-development`,
-`resolve-pr`, and `agents-run`. Repository-specific lifecycle overlays stay
-with the repository that owns them.
+`resolve-pr`, and `agents-run`. `sdlc` orchestrates the full funnel against the
+private issue ledger named by `$SDLC_REPO`.
 
 ## Tests
 
