@@ -111,6 +111,21 @@ commit, unlanded decisions, unlanded features, uncovered in-scope files) and
 names what the pass should prune. The judgement half of the pass — what to
 delete, what to consolidate — is in `DREAMING.md`.
 
+### The commit gate
+
+Personal work lands by direct commit, so the structural gate runs on the client:
+
+```sh
+/path/to/ai-sdlc/hooks/install.sh /path/to/ai-sdlc-state   # sets core.hooksPath
+```
+
+The hook lives in this repo, so one copy gates every state checkout and a change
+to the gate is a diff here. It refuses a commit whose graph does not parse or
+whose references dangle, refuses any change under `principles/` that is not in
+`principles/proposed/`, and stamps designs whose claims hold in the same commit.
+A claim that fails on a design that has never been verified is `claim-pending`
+(warn) until `[dream] grace_hours` elapses, so state may lead code.
+
 ## Skills
 
 `skills/` holds the generic agent phase skills: `research`,

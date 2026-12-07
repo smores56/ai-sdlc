@@ -1,0 +1,50 @@
+#!/bin/sh
+# Structural gate for an ai-sdlc-state commit. Installed with
+# `hooks/install.sh`, which points core.hooksPath at this directory.
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+tool=$(sed -n 's/^[[:space:]]*tool[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$root/flow.toml" | head -n 1)
+if [ -z "$tool" ]; then
+    echo "pre-commit: flow.toml names no tool checkout" >&2
+    exit 1
+fi
+case $tool in
+    /*) ;;
+    *) tool="$root/$tool" ;;
+esac
+if [ ! -f "$tool/flow.py" ]; then
+    echo "pre-commit: no flow.py at $tool" >&2
+    exit 1
+fi
+
+flow() { python3 "$tool/flow.py" --root "$root" "$@"; }
+
+# A principle is a throughline: an agent may only commit a proposal. Promotion
+# into principles/ is the human's move, and it re-addresses every pin.
+staged=$(git diff --cached --name-only --diff-filter=ACMRD -- principles/ || true)
+if [ -n "$staged" ]; then
+    unproposed=$(printf '%s\n' "$staged" | grep -v '^principles/proposed/' || true)
+    if [ -n "$unproposed" ]; then
+        echo "pre-commit: principle changes must be proposed under principles/proposed/" >&2
+        printf '%s\n' "$unproposed" | sed 's/^/  /' >&2
+        exit 1
+    fi
+fi
+
+if ! flow check >/dev/null; then
+    flow check || true
+    echo "pre-commit: flow check refused this commit" >&2
+    exit 1
+fi
+
+# Stamping is a fact, not an approval. A failing claim is drift, reported by
+# `flow dream`, and must not block a commit that fixes something else.
+flow verify --stamp >/dev/null 2>&1 || true
+git add -u -- designs/ 2>/dev/null || true
+
+if ! flow check >/dev/null; then
+    flow check || true
+    echo "pre-commit: flow check refused this commit after stamping" >&2
+    exit 1
+fi

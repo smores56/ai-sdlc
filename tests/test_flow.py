@@ -95,7 +95,8 @@ class Fixture:
             git(repo, "add", "-A")
             git(repo, "commit", "-qm", "baseline")
         self.write_state("flow.toml",
-                         '[repos]\ncode = "../code"\napi = "../api"\n[dream]\nstale_days = 9999\n')
+                         '[repos]\ncode = "../code"\napi = "../api"\n'
+                         '[dream]\nstale_days = 9999\ngrace_hours = 0\n')
         self.write_state("principles/files.md", PRINCIPLE)
         self.pin = flow.blob(os.path.join(self.state, "principles", "files.md"))
         self.write_state("decisions/use-files.md", DECISION % {"pin": self.pin})
@@ -104,6 +105,9 @@ class Fixture:
         self.scope = scope
         self.write_design()
         self.write_state("features/fast/feature.md", FEATURE % {"lands": ""})
+        git(self.state, "init", "-q")
+        git(self.state, "add", "-A")
+        git(self.state, "commit", "-qm", "state")
 
     def write_state(self, rel, text):
         path = os.path.join(self.state, rel)
@@ -210,6 +214,31 @@ check = { kind = "file", path = "" }
         self.f.write_design()
         self.assertIn("claim-uncheckable", self.f.codes())
 
+    def test_a_failing_claim_is_pending_inside_the_grace_window(self):
+        self.f.write_state("flow.toml",
+                           '[repos]\ncode = "../code"\napi = "../api"\n'
+                           '[dream]\nstale_days = 9999\ngrace_hours = 24\n')
+        self.f.commits = {}
+        self.f.write_design()
+        git(self.f.state, "add", "-A")
+        git(self.f.state, "commit", "-qm", "unverified")
+        self.f.commit(self.f.code, "PORT = 9090\n")
+        codes = self.f.codes()
+        self.assertIn("claim-pending", codes)
+        self.assertNotIn("claim-false", codes)
+        self.assertEqual(flow.main(["--root", self.f.state, "dream"]), 0)
+
+    def test_a_failing_claim_goes_false_after_the_grace_window(self):
+        self.f.commit(self.f.code, "PORT = 9090\n")
+        self.assertIn("claim-false", self.f.codes())
+        self.assertNotIn("claim-pending", self.f.codes())
+
+    def test_proposed_principles_are_reported_not_loaded(self):
+        self.f.write_state("principles/proposed/lighter.md",
+                           '+++\nid = "principle:lighter"\ntitle = "Lighter"\n+++\n\nbody\n')
+        self.assertIn("principle-proposed", self.f.codes())
+        self.assertNotIn("principle:lighter", self.f.nodes())
+
     def test_broken_regex_is_a_finding_not_a_crash(self):
         self.f.extra = """
 [[claims]]
@@ -244,13 +273,13 @@ check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
             handle.write("port: 8080\n")
         self.assertIn("scope-drift", self.f.codes())
 
-    def test_uncovered_file_covers_the_whole_scope(self):
+    def test_a_moved_file_with_no_claim_is_an_uncovered_change(self):
         os.makedirs(os.path.join(self.f.code, "sub"))
         with open(os.path.join(self.f.code, "sub", "x.py"), "w") as handle:
             handle.write("X = 1\n")
         git(self.f.code, "add", "-A")
         git(self.f.code, "commit", "-qm", "add")
-        self.assertIn("uncovered-file", self.f.codes())
+        self.assertIn("uncovered-change", self.f.codes())
 
     def test_unknown_verified_commit_is_an_error(self):
         self.f.commits = {"code": "deadbeefdeadbeef"}
@@ -268,9 +297,6 @@ check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
         self.assertTrue(any("api" in reason for reason in why), why)
 
     def test_home_scope_ignores_the_state_tree(self):
-        git(self.f.state, "init", "-q")
-        git(self.f.state, "add", "-A")
-        git(self.f.state, "commit", "-qm", "state")
         self.f.commits = {"home": git(self.f.state, "rev-parse", "--short", "HEAD")}
         self.f.scope = '["**"]'
         self.f.write_design()

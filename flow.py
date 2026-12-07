@@ -20,6 +20,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass
 
@@ -221,6 +222,16 @@ def pins(root, nodes, found, node, field="principles"):
                 % (node.id, ref, str(sha)[:12], actual[:12]), node.path, node.id))
 
 
+def grace_hours(cfg):
+    return float((cfg.get("dream") or {}).get("grace_hours", 24))
+
+
+def design_age_hours(root, path):
+    """Hours since the design's last commit; None when the state is not a repo."""
+    out = git(root, "log", "-1", "--format=%ct", "--", os.path.relpath(path, root))
+    return None if out is None else (time.time() - int(out)) / 3600.0
+
+
 def claim_list(node):
     claims = node.data.get("claims")
     return claims if isinstance(claims, list) else []
@@ -228,6 +239,10 @@ def claim_list(node):
 
 def structural(root, cfg, nodes):
     found = []
+    for proposal in _md(os.path.join(root, "principles", "proposed")):
+        found.append(Finding("principle-proposed", "info",
+                             "awaiting human promotion into principles/",
+                             rel(root, proposal)))
     for node in nodes.values():
         if node.kind == "design":
             state = node.data.get("state", "current")
@@ -447,14 +462,6 @@ def claimed(root, cfg, design):
     return paths
 
 
-def scoped(root, cfg, design):
-    paths = set()
-    for entry in design.data.get("scope") or []:
-        if isinstance(entry, str):
-            paths.update(os.path.realpath(p) for p in expand(root, cfg, entry))
-    return paths
-
-
 def landed(root, cfg, nodes, feature, results):
     """(status, reason): (True|False, str). One predicate for gate and prune."""
     lands = feature.data.get("lands")
@@ -492,8 +499,20 @@ def dream(root, cfg, nodes):
             found.append(Finding("claim-error", "error", "claim %s: %s" % (cid, detail),
                                  node.path, node.id))
         elif not ok:
-            found.append(Finding("claim-false", "error", "claim %s false: %s" % (cid, detail),
-                                 node.path, node.id))
+            # Grace is for a projection that has never been verified: state may
+            # lead code. Once a design is verified, a failing claim is drift.
+            window = grace_hours(cfg)
+            age = design_age_hours(root, node.path)
+            verified = (node.data.get("verified") or {}).get("commits") or {}
+            if not verified and age is not None and age < window:
+                found.append(Finding(
+                    "claim-pending", "warn",
+                    "claim %s pending (%dh of %gh grace): %s"
+                    % (cid, age, window, detail), node.path, node.id))
+            else:
+                found.append(Finding("claim-false", "error",
+                                     "claim %s false: %s" % (cid, detail),
+                                     node.path, node.id))
 
     for design in [n for n in nodes.values() if n.kind == "design"]:
         commits, changed = changed_since(root, cfg, design, found)
@@ -507,15 +526,11 @@ def dream(root, cfg, nodes):
                 "%d file(s) moved since verification; projection not re-verified"
                 % len(changed), design.path, design.id))
         covered = claimed(root, cfg, design)
-        uncovered = [p for p in scoped(root, cfg, design) if os.path.realpath(p) not in covered]
+        uncovered = [p for p in changed if os.path.realpath(p) not in covered]
         for path in uncovered[:5]:
-            found.append(Finding("uncovered-file", "warn",
-                                 "%s is in scope but no claim covers it" % rel(root, path),
+            found.append(Finding("uncovered-change", "warn",
+                                 "%s moved but no claim watches it" % rel(root, path),
                                  design.path, design.id))
-        if len(uncovered) > 5:
-            found.append(Finding("uncovered-file", "warn",
-                                 "and %d more in-scope files with no claim"
-                                 % (len(uncovered) - 5), design.path, design.id))
         verified = design.data.get("verified") or {}
         stale = int((cfg.get("dream") or {}).get("stale_days", 30))
         at = str(verified.get("at", ""))
