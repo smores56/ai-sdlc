@@ -354,6 +354,8 @@ class GhTest(unittest.TestCase):
         env = dict(os.environ)
         env["PATH"] = self.bin + os.pathsep + (path if path is not None else env.get("PATH", ""))
         env["SDLC_REPO"] = "test/repo"
+        # The machine checkout must not decide what a test reads.
+        env.pop("AI_SDLC_STATE", None)
         env["FAKE_GH_STATE"] = self.state
         env.update(extra_env or {})
         return run_cli(args, env, stdin)
