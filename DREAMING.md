@@ -40,8 +40,9 @@ run often, then choose what schedules it.
      and which it leaves true, then re-verify and stamp.
    - `verified-commit-unknown` — history moved (rebase, force-push, re-clone).
      Re-verify against the current commit and say so in the commit message.
-   - `decision-unlanded` — the design should cite the decision and state its
-     consequence.
+   - `decision-dangling` — the claim a decision justifies was renamed or
+     deleted. Re-point the decision or delete it; a decision that justifies
+     nothing is ceremony.
    - `feature-done-unlanded` — the feature claimed a landing that never
      happened. Land the claim, or reopen the feature.
 4. **Prune.** `feature-prunable` is mechanical: delete those features. A

@@ -232,6 +232,12 @@ def design_age_hours(root, path):
     return None if out is None else (time.time() - int(out)) / 3600.0
 
 
+def justified(node):
+    """A decision names what it justifies: `design:x` or `design:x#C1`."""
+    values = node.data.get("justifies")
+    return [v for v in values if isinstance(v, str)] if isinstance(values, list) else []
+
+
 def claim_list(node):
     claims = node.data.get("claims")
     return claims if isinstance(claims, list) else []
@@ -269,7 +275,6 @@ def structural(root, cfg, nodes):
                 found.append(Finding("principle-unpinned", "warn",
                                      "design pins no principle", node.path, node.id))
             pins(root, nodes, found, node)
-            dangling(nodes, found, node, "decision", "decisions", "dangling-ref")
             claims = node.data.get("claims")
             if claims is not None and not isinstance(claims, list):
                 found.append(Finding("bad-frontmatter", "error",
@@ -342,19 +347,34 @@ def structural(root, cfg, nodes):
                                      "verified must be a table", node.path, node.id))
         if node.kind == "decision":
             pins(root, nodes, found, node)
-            dangling(nodes, found, node, "design", "affects", "dangling-ref")
+            refs_ = justified(node)
+            if not refs_:
+                found.append(Finding("decision-no-claim", "error",
+                                     "names no claim or design it justifies: ceremony",
+                                     node.path, node.id))
+            for ref in refs_:
+                design_id, _, claim_id = ref.partition("#")
+                design = nodes.get(design_id)
+                if design is None or design.kind != "design":
+                    found.append(Finding("decision-dangling", "error",
+                                         "%s justifies missing %s" % (node.id, design_id),
+                                         node.path, node.id))
+                    continue
+                if claim_id and claim_id not in [c.get("id") for c in claim_list(design)]:
+                    found.append(Finding("decision-dangling", "error",
+                                         "%s justifies %s, which %s does not declare"
+                                         % (node.id, ref, design_id),
+                                         node.path, node.id))
             if node.data.get("status") not in DECISION_STATUSES:
                 found.append(Finding("bad-status", "error", "unknown decision status %r"
                                      % node.data.get("status"), node.path, node.id))
-            if node.data.get("status") == "accepted" and not node.data.get("affects"):
-                found.append(Finding("decision-unscoped", "warn",
-                                     "accepted decision names no design it affects",
-                                     node.path, node.id))
         if node.kind == "feature":
             pins(root, nodes, found, node)
-            if not node.data.get("targets"):
+            lands_ = node.data.get("lands")
+            files_ = lands_.get("files") if isinstance(lands_, dict) else None
+            if not node.data.get("targets") and not files_:
                 found.append(Finding("feature-no-target", "error",
-                                     "no design target: the delta has nowhere to land",
+                                     "no design target and no landed files",
                                      node.path, node.id))
             dangling(nodes, found, node, "design", "targets", "dangling-ref")
             if node.data.get("status") not in FEATURE_STATUSES:
@@ -469,8 +489,12 @@ def landed(root, cfg, nodes, feature, results):
         return False, "no `lands` entry"
     claim_refs = [c for c in lands.get("claims") or [] if isinstance(c, str)]
     decisions = [d for d in lands.get("decisions") or [] if isinstance(d, str)]
-    if not claim_refs and not decisions:
+    files = [f for f in lands.get("files") or [] if isinstance(f, str)]
+    if not claim_refs and not decisions and not files:
         return False, "empty `lands` entry"
+    for entry in files:
+        if not expand(root, cfg, entry):
+            return False, "%s does not exist" % entry
     targets = feature.data.get("targets") or []
     for ref in claim_refs:
         target, _, cid = ref.partition("#")
@@ -481,11 +505,11 @@ def landed(root, cfg, nodes, feature, results):
         if results.get((target, cid)) is not True:
             return False, "%s#%s does not hold" % (target, cid)
     for decision_id in decisions:
-        if decision_id not in nodes:
+        node = nodes.get(decision_id)
+        if node is None or node.kind != "decision":
             return False, "%s is not in the tree" % decision_id
-        if not any(decision_id in (nodes[t].data.get("decisions") or [])
-                   for t in targets if t in nodes):
-            return False, "%s is cited by no target design" % decision_id
+        if not any(ref.partition("#")[0] in targets for ref in justified(node)):
+            return False, "%s justifies no claim in a target design" % decision_id
     return True, ""
 
 
@@ -557,17 +581,6 @@ def dream(root, cfg, nodes):
             found.append(Finding("feature-prunable", "warn",
                                  "done and landed: delete it, git keeps the record",
                                  feature.path, feature.id))
-
-    for decision in [n for n in nodes.values() if n.kind == "decision"]:
-        if decision.data.get("status") != "accepted":
-            continue
-        for design_id in refs(decision, "design", "affects"):
-            design = nodes.get(design_id)
-            if design and decision.id not in (design.data.get("decisions") or []):
-                found.append(Finding(
-                    "decision-unlanded", "error",
-                    "%s is accepted but %s does not cite it" % (decision.id, design_id),
-                    decision.path, decision.id))
 
     pinned = {ref for node in nodes.values() for ref in (node.data.get("principles") or {})}
     for principle in [n for n in nodes.values() if n.kind == "principle"]:

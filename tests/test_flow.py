@@ -24,7 +24,7 @@ id = "decision:use-files"
 title = "Use files"
 status = "accepted"
 date = "2026-12-01"
-affects = ["design:svc"]
+justifies = ["design:svc#C1"]
 principles = { "principle:files" = "%(pin)s" }
 +++
 
@@ -38,7 +38,6 @@ state = "current"
 scope = %(scope)s
 verified = { at = "2026-12-01", commits = %(commits)s }
 principles = { "principle:files" = "%(pin)s" }
-decisions = ["decision:use-files"]
 
 [[claims]]
 id = "C1"
@@ -308,15 +307,21 @@ check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
 
     # decisions and features
 
-    def test_accepted_decision_without_affects_is_warned(self):
+    def test_decision_without_justifies_is_ceremony(self):
         self.f.write_state("decisions/use-files.md", (DECISION % {"pin": self.f.pin}).replace(
-            'affects = ["design:svc"]\n', ""))
-        self.assertIn("decision-unscoped", self.f.codes())
+            'justifies = ["design:svc#C1"]\n', ""))
+        self.assertIn("decision-no-claim", self.f.codes())
 
-    def test_uncited_accepted_decision_is_unlanded(self):
-        nodes = self.f.nodes()
-        nodes["design:svc"].data["decisions"] = []
-        self.assertIn("decision-unlanded", self.f.codes(nodes))
+    def test_decision_justifying_a_missing_claim_is_dangling(self):
+        self.f.write_state("decisions/use-files.md", (DECISION % {"pin": self.f.pin}).replace(
+            '"design:svc#C1"', '"design:svc#C9"'))
+        self.assertIn("decision-dangling", self.f.codes())
+
+    def test_decision_may_justify_a_whole_design(self):
+        self.f.write_state("decisions/use-files.md", (DECISION % {"pin": self.f.pin}).replace(
+            '"design:svc#C1"', '"design:svc"'))
+        self.assertNotIn("decision-dangling", self.f.codes())
+        self.assertNotIn("decision-no-claim", self.f.codes())
 
     def test_done_feature_with_a_missing_claim_is_unlanded(self):
         self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
@@ -359,6 +364,40 @@ check = { kind = "file", path = "code:fast.py" }
         codes = self.f.codes()
         self.assertIn("feature-done-unlanded", codes)
         self.assertIn("claim-false", codes)
+        self.assertNotIn("feature-prunable", codes)
+
+    def test_data_only_feature_lands_files(self):
+        self.f.write_state("features/fast/feature.md", """+++
+id = "feature:fast"
+title = "Fast path"
+status = "done"
+opened = "2026-12-02"
+targets = []
+lands = { files = ["notes/imported.md"] }
++++
+
+Delta.
+""")
+        self.f.write_state("notes/imported.md", "imported\n")
+        codes = self.f.codes()
+        self.assertIn("feature-prunable", codes)
+        self.assertNotIn("feature-no-target", codes)
+        self.assertNotIn("feature-done-unlanded", codes)
+
+    def test_data_only_feature_with_a_missing_file_is_unlanded(self):
+        self.f.write_state("features/fast/feature.md", """+++
+id = "feature:fast"
+title = "Fast path"
+status = "done"
+opened = "2026-12-02"
+targets = []
+lands = { files = ["notes/imported.md"] }
++++
+
+Delta.
+""")
+        codes = self.f.codes()
+        self.assertIn("feature-done-unlanded", codes)
         self.assertNotIn("feature-prunable", codes)
 
     # stamping

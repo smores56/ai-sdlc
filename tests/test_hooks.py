@@ -69,14 +69,12 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.commit("propose").returncode, 0)
 
     def test_a_broken_graph_is_refused(self):
-        self.write("designs/bad.md", '+++\nid = "design:bad"\ntitle = "B"\n'
-                                     'scope = ["tool:flow.py"]\n'
-                                     'decisions = ["decision:nope"]\n'
-                                     '\n[[claims]]\nid = "C1"\ntext = "t"\n'
-                                     'check = { kind = "file", path = "tool:flow.py" }\n+++\n')
+        self.write("decisions/bad.md", '+++\nid = "decision:bad"\ntitle = "B"\n'
+                                        'status = "accepted"\n'
+                                        'justifies = ["design:nope#C1"]\n+++\n')
         result = self.commit("broken")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("dangling-ref", result.stderr)
+        self.assertIn("decision-dangling", result.stderr)
 
     def test_a_clean_commit_stamps_the_design(self):
         self.write("notes.md", "notes\n")
