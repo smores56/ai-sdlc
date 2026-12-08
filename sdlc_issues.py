@@ -577,7 +577,8 @@ def tree_task_index(nodes):
 def tree_feature_tasks(feature, nodes):
     return sorted(
         (node for node in nodes.values()
-         if node.kind == "task" and node.data.get("feature") == feature.id),
+         if node.kind == "task"
+         and sdlc_check.task_feature_id(node.path) == feature.id),
         key=lambda node: node.path,
     )
 
@@ -1825,8 +1826,10 @@ def tui_state_build(root):
     nodes, _ = sdlc_check.load(root)
     tasks = {}
     for node in nodes.values():
-        if node.kind == "task" and isinstance(node.data.get("feature"), str):
-            tasks.setdefault(node.data["feature"], []).append(node)
+        if node.kind == "task":
+            feature_id = sdlc_check.task_feature_id(node.path)
+            if feature_id:
+                tasks.setdefault(feature_id, []).append(node)
     features = []
     for node in sorted((item for item in nodes.values() if item.kind == "feature"),
                        key=lambda item: item.id):
@@ -2019,7 +2022,7 @@ def tui_state_signature(root):
     if not root or not sdlc_check.is_state_tree(root):
         return None
     signature = []
-    for _, path in sdlc_check.sources(root):
+    for _, path, _ in sdlc_check.sources(root):
         try:
             info = os.stat(path)
         except OSError:

@@ -34,9 +34,11 @@ TASK_STATUSES = ("proposed", "todo", "active", "done", "abandoned")
 DESIGN_STATES = ("draft", "current", "retired")
 IDEA_STATUSES = ("open", "spiking", "parked", "answered")
 IDEA_NEXT = ("research", "spike", "prototype", "design")
-STATE_DIRS = ("principles", "designs", "decisions", "features", "dreams")
+STATE_DIRS = ("principles", "designs", "features", "ideas")
 NODE_FILES = ("feature.md", "task.md", "design.md",
               "principle.md", "decision.md", "idea.md")
+# Tool-written state lives in state.json; frontmatter keeps structure only.
+STATE_KEYS = ("status", "approval", "lands", "priority", "verified")
 
 
 class FrontmatterError(Exception):
@@ -54,6 +56,7 @@ class Node:
     path: str
     data: dict
     body: str
+    legacy: bool = False
 
 
 @dataclass
@@ -92,6 +95,71 @@ def blob(path):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
+def _toml_key(key):
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key)
+
+
+def _toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[%s]" % ", ".join(_toml_value(item) for item in value)
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        return "{ %s }" % ", ".join(
+            "%s = %s" % (_toml_key(key), _toml_value(item))
+            for key, item in value.items())
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _toml_multiline(value):
+    escaped = value.replace("\\", "\\\\").replace('"""', '\\"""')
+    if escaped.endswith('"') and not escaped.endswith('\\"'):
+        escaped = escaped[:-1] + '\\"'
+    return '"""\n%s"""' % escaped
+
+
+def frontmatter_text(data, body):
+    """Render a node: scalars first, then `[[array]]` tables, then the prose."""
+    scalars, tables = [], []
+    for key, value in data.items():
+        if isinstance(value, list) and value and all(
+                isinstance(item, dict) for item in value):
+            tables.append((key, value))
+            continue
+        if key == "verify" and isinstance(value, str):
+            scalars.append("verify = %s" % _toml_multiline(value))
+        else:
+            scalars.append("%s = %s" % (_toml_key(key), _toml_value(value)))
+    for key, items in tables:
+        for item in items:
+            scalars.append("[[%s]]" % _toml_key(key))
+            for name, value in item.items():
+                # No spaces around `=` for table fields: a claim's `id` must not
+                # read as the node-level id a grep or a reader looks for.
+                scalars.append("%s=%s" % (_toml_key(name), _toml_value(value)))
+    text = "\n".join([FENCE, *scalars, FENCE])
+    return text + "\n\n" + body.strip("\n") + "\n"
+
+
+def split_verify(body):
+    """(verify text, remaining prose) from a task's leading `Verify:` block."""
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("Verify:"):
+            first = stripped[len("Verify:"):].strip()
+            block = ([first] if first else []) + lines[index + 1:]
+            return ("\n".join(block).strip("\n"),
+                    "\n".join(lines[:index]).strip("\n"))
+    return None, body.strip("\n")
+
+
 def _md(directory):
     try:
         names = sorted(os.listdir(directory))
@@ -109,30 +177,104 @@ def _dirs(directory):
             if os.path.isdir(os.path.join(directory, n)) and not n.startswith(".")]
 
 
+def _parts(path):
+    return os.path.normpath(path).replace(os.sep, "/").split("/")
+
+
+def path_id(root, kind, path):
+    """The id a directory-layout node gets from its path, or None."""
+    parts = _parts(os.path.relpath(path, root))
+    if kind == "principle" and len(parts) == 3 and parts[0] == "principles" \
+            and parts[2] == "principle.md":
+        return "principle:" + parts[1]
+    if kind == "design" and len(parts) == 3 and parts[0] == "designs" \
+            and parts[2] == "design.md":
+        return "design:" + parts[1]
+    if kind == "decision" and len(parts) == 5 and parts[0] == "designs" \
+            and parts[2] == "decisions" and parts[4] == "decision.md":
+        return "decision:" + parts[3]
+    if kind == "feature" and len(parts) == 3 and parts[0] == "features" \
+            and parts[2] == "feature.md":
+        return "feature:" + parts[1]
+    if kind == "task" and len(parts) == 5 and parts[0] == "features" \
+            and parts[2] == "tasks" and parts[4] == "task.md":
+        return "task:" + parts[3]
+    if kind == "idea" and len(parts) == 3 and parts[0] == "ideas" \
+            and parts[2] == "idea.md":
+        return "idea:" + parts[1]
+    return None
+
+
+def _component_id(path, head, marker, kind):
+    """The id of the node whose path holds `<head>/<slug>/<marker>`."""
+    parts = _parts(path)
+    for index in range(len(parts) - 2, -1, -1):
+        if parts[index] == head and parts[index + 1] and marker in parts[index + 2:]:
+            return "%s:%s" % (kind, parts[index + 1])
+    return None
+
+
+def task_feature_id(path):
+    """A task under `features/<f>/tasks/` belongs to `feature:<f>`."""
+    return _component_id(path, "features", "tasks", "feature")
+
+
+def decision_design_id(path):
+    """A decision under `designs/<d>/decisions/` belongs to `design:<d>`."""
+    return _component_id(path, "designs", "decisions", "design")
+
+
+def slug(node_id):
+    return node_id.split(":", 1)[1]
+
+
 def sources(root):
-    found = [("principle", p) for p in _md(os.path.join(root, "principles"))]
+    """(kind, path, legacy) for every node; old flat files stay readable."""
+    found = []
+    principles = os.path.join(root, "principles")
+    found += [("principle", p, True) for p in _md(principles)]
+    for group in _dirs(principles):
+        node = os.path.join(group, "principle.md")
+        if os.path.isfile(node):
+            found.append(("principle", node, False))
     designs = os.path.join(root, "designs")
-    found += [("design", p) for p in _md(designs)]
+    found += [("design", p, True) for p in _md(designs)]
     for group in _dirs(designs):
-        found += [("design", p) for p in _md(group)]
-    found += [("decision", p) for p in _md(os.path.join(root, "decisions"))]
+        node = os.path.join(group, "design.md")
+        if os.path.isfile(node):
+            found.append(("design", node, False))
+        else:
+            found += [("design", p, True) for p in _md(group)]
+        for decision in _dirs(os.path.join(group, "decisions")):
+            node = os.path.join(decision, "decision.md")
+            if os.path.isfile(node):
+                found.append(("decision", node, False))
+    found += [("decision", p, True) for p in _md(os.path.join(root, "decisions"))]
     for idea in _dirs(os.path.join(root, "ideas")):
-        found.append(("idea", os.path.join(idea, "idea.md")))
+        found.append(("idea", os.path.join(idea, "idea.md"), False))
     for feature in _dirs(os.path.join(root, "features")):
-        found.append(("feature", os.path.join(feature, "feature.md")))
-        found += [("task", p) for p in _md(os.path.join(feature, "tasks"))]
-    return [(kind, path) for kind, path in found if os.path.isfile(path)]
+        found.append(("feature", os.path.join(feature, "feature.md"), False))
+        tasks = os.path.join(feature, "tasks")
+        found += [("task", p, True) for p in _md(tasks)]
+        for task in _dirs(tasks):
+            node = os.path.join(task, "task.md")
+            if os.path.isfile(node):
+                found.append(("task", node, False))
+    return [(kind, path, legacy) for kind, path, legacy in found if os.path.isfile(path)]
 
 
 def load(root):
     nodes, findings = {}, []
-    for kind, path in sources(root):
+    for kind, path, legacy in sources(root):
         try:
             data, body = parse(path)
         except (FrontmatterError, OSError, UnicodeDecodeError) as exc:
             findings.append(Finding("bad-frontmatter", "error", str(exc), rel(root, path)))
             continue
-        nid = data.get("id")
+        if legacy:
+            nid = data.get("id")
+        else:
+            nid = path_id(root, kind, path)
         if not isinstance(nid, str) or not nid.startswith(kind + ":"):
             findings.append(Finding("bad-frontmatter", "error",
                                     'id must be "%s:<slug>"' % kind, rel(root, path)))
@@ -144,7 +286,7 @@ def load(root):
         state_data, state_findings = read_state(path, root)
         findings.extend(state_findings)
         data.update(state_data)
-        nodes[nid] = Node(nid, kind, path, data, body)
+        nodes[nid] = Node(nid, kind, path, data, body, legacy)
     return nodes, findings
 
 
@@ -266,7 +408,12 @@ def repo_root(root):
     common = git(root, "rev-parse", "--git-common-dir")
     if common is None:
         return os.getcwd()
-    return os.path.dirname(os.path.abspath(os.path.join(root, common)))
+    # git answers with the real path (`/private/...` on macOS); re-anchor that
+    # on the caller's spelling so resolved repo paths stay in its namespace.
+    absolute = os.path.abspath(root)
+    common = os.path.normpath(os.path.join(absolute, common))
+    relative = os.path.relpath(common, os.path.realpath(root))
+    return os.path.dirname(os.path.normpath(os.path.join(absolute, relative)))
 
 
 def toplevel(repo):
@@ -548,24 +695,47 @@ def structural(root, cfg, nodes):
                                      "verified must be a table", node.path, node.id))
         if node.kind == "decision":
             pins(root, nodes, found, node)
-            refs_ = justified(node)
-            if not refs_:
-                found.append(Finding("decision-no-claim", "error",
-                                     "names no claim or design it justifies: ceremony",
-                                     node.path, node.id))
-            for ref in refs_:
-                design_id, _, claim_id = ref.partition("#")
-                design = nodes.get(design_id)
+            if node.legacy:
+                refs_ = justified(node)
+                if not refs_:
+                    found.append(Finding("decision-no-claim", "error",
+                                         "names no claim or design it justifies: ceremony",
+                                         node.path, node.id))
+                for ref in refs_:
+                    design_id, _, claim_id = ref.partition("#")
+                    design = nodes.get(design_id)
+                    if design is None or design.kind != "design":
+                        found.append(Finding("decision-dangling", "error",
+                                             "%s justifies missing %s" % (node.id, design_id),
+                                             node.path, node.id))
+                        continue
+                    if claim_id and claim_id not in [c.get("id") for c in claim_list(design)]:
+                        found.append(Finding("decision-dangling", "error",
+                                             "%s justifies %s, which %s does not declare"
+                                             % (node.id, ref, design_id),
+                                             node.path, node.id))
+            else:
+                raw = node.data.get("justifies")
+                if raw is not None and not (
+                        isinstance(raw, list)
+                        and all(isinstance(item, str) for item in raw)):
+                    found.append(Finding("bad-frontmatter", "error",
+                                         "justifies must be a list of claim ids",
+                                         node.path, node.id))
+                owner = decision_design_id(node.path)
+                design = nodes.get(owner) if owner else None
                 if design is None or design.kind != "design":
                     found.append(Finding("decision-dangling", "error",
-                                         "%s justifies missing %s" % (node.id, design_id),
+                                         "%s has no design at %s" % (node.id, owner or "?"),
                                          node.path, node.id))
-                    continue
-                if claim_id and claim_id not in [c.get("id") for c in claim_list(design)]:
-                    found.append(Finding("decision-dangling", "error",
-                                         "%s justifies %s, which %s does not declare"
-                                         % (node.id, ref, design_id),
-                                         node.path, node.id))
+                else:
+                    declared = [c.get("id") for c in claim_list(design)]
+                    for claim_id in justified(node):
+                        if claim_id not in declared:
+                            found.append(Finding(
+                                "decision-dangling", "error",
+                                "%s justifies %s, which %s does not declare"
+                                % (node.id, claim_id, owner), node.path, node.id))
             if node.data.get("status") not in DECISION_STATUSES:
                 found.append(Finding("bad-status", "error", "unknown decision status %r"
                                      % node.data.get("status"), node.path, node.id))
@@ -630,12 +800,18 @@ def structural(root, cfg, nodes):
                                      "answered: delete it, git keeps the record",
                                      node.path, node.id))
         if node.kind == "task":
-            feature = node.data.get("feature")
-            if not isinstance(feature, str):
-                found.append(Finding("missing-ref", "error", "task names no feature",
+            owner = task_feature_id(node.path)
+            feature = nodes.get(owner) if owner else None
+            if feature is None or feature.kind != "feature":
+                found.append(Finding("missing-ref", "error",
+                                     "task is not under a feature's tasks directory",
                                      node.path, node.id))
-            else:
-                dangling(nodes, found, node, "feature", "feature", "dangling-ref")
+            if not node.legacy:
+                verify = node.data.get("verify")
+                if not (isinstance(verify, str) and verify.strip()):
+                    found.append(Finding("task-no-verify", "warn",
+                                         "no verify command in frontmatter",
+                                         node.path, node.id))
             status = node.data.get("status")
             if status is not None and status not in TASK_STATUSES:
                 found.append(Finding("bad-status", "error", "unknown task status %r"
@@ -704,8 +880,14 @@ def verify(root, cfg, nodes):
 
 def state_path(root, path):
     real = os.path.realpath(path)
-    return any(real.startswith(os.path.realpath(os.path.join(root, d)) + os.sep)
-               for d in STATE_DIRS)
+    for directory in STATE_DIRS:
+        base = os.path.realpath(os.path.join(root, directory))
+        try:
+            if os.path.commonpath([real, base]) == base:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def changed_since(root, cfg, design, found):
@@ -1027,7 +1209,7 @@ def main(argv=None):
                   % (named, os.path.join(requested, "flow.toml")), file=sys.stderr)
         else:
             print("flow: no state tree at %s; looked for flow.toml, a registry directory "
-                  "(principles, designs, decisions, features, dreams), or a sibling "
+                  "(principles, designs, features, ideas), or a sibling "
                   "checkout naming it as tool" % requested, file=sys.stderr)
         return 3
 

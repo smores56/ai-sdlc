@@ -374,8 +374,8 @@ check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
         self.f.commits = {"home": git(self.f.state, "rev-parse", "--short", "HEAD")}
         self.f.scope = '["**"]'
         self.f.write_design()
-        self.f.write_state("decisions/other.md", "+++\nid = \"decision:other\"\ntitle = \"o\"\n"
-                           "status = \"proposed\"\n+++\n\nbody\n")
+        self.f.write_state("principles/other/principle.md",
+                           "+++\ntitle = \"Other\"\n+++\n\nbody\n")
         git(self.f.state, "add", "-A")
         git(self.f.state, "commit", "-qm", "state edit")
         self.assertNotIn("scope-drift", self.f.codes())
@@ -524,42 +524,17 @@ Delta.
         self.assertEqual(cycles[0].path,
                          os.path.join(self.f.state, "features/fast/tasks/a.md"))
 
-    def test_task_feature_must_name_a_feature(self):
-        self.f.write_task("one", status="todo")
-        self.f.write_task("two", status="todo")
-        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
-        with open(path) as handle:
-            text = handle.read()
+    def test_task_belongs_to_the_feature_that_owns_its_path(self):
         self.f.write_state("features/fast/tasks/one.md",
-                           text.replace('feature = "feature:fast"',
-                                        'feature = "task:two"'))
-        refs = [item for item in self.f.dream() if item.code == "dangling-ref"]
-        self.assertEqual([item.path for item in refs], [path])
-        self.assertIn("task:one names task:two, which is a task, not a feature",
-                      refs[0].message)
+                           '+++\nid = "task:one"\ntitle = "Task"\n'
+                           'status = "todo"\n+++\n\nTask.\n')
+        self.assertEqual([item for item in self.f.dream()
+                          if item.code in ("missing-ref", "dangling-ref")], [])
 
     def test_task_with_a_resolvable_blocker_reports_nothing(self):
         self.f.write_task("one", status="todo", blocked='["task:two"]')
         self.f.write_task("two", status="done")
         self.assertEqual(self.f.codes(), [])
-
-    def test_task_without_a_feature_is_an_error(self):
-        self.f.write_state("features/fast/tasks/one.md",
-                           '+++\nid = "task:one"\ntitle = "Task"\nstatus = "todo"\n'
-                           '+++\n\nTask.\n')
-        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
-        found = self.f.dream()
-        self.assertEqual([item.path for item in found if item.code == "missing-ref"],
-                         [path])
-
-    def test_task_feature_must_be_a_string(self):
-        self.f.write_state("features/fast/tasks/one.md",
-                           '+++\nid = "task:one"\ntitle = "Task"\nstatus = "todo"\n'
-                           'feature = 7\n+++\n\nTask.\n')
-        path = os.path.join(self.f.state, "features/fast/tasks/one.md")
-        found = self.f.dream()
-        self.assertEqual([item.path for item in found if item.code == "missing-ref"],
-                         [path])
 
     def test_approval_at_must_be_a_string(self):
         self.f.write_feature("active", "approval = { at = 7 }")
@@ -832,6 +807,38 @@ class StateFileTest(unittest.TestCase):
             self.assertNotIn(name, source)
         writer = source[source.index("def write_state"):source.index("def parse_lines")]
         self.assertNotIn("startswith", writer)
+
+
+class PathTests(unittest.TestCase):
+    def test_repo_root_keeps_the_callers_path_namespace(self):
+        with tempfile.TemporaryDirectory() as base:
+            real = os.path.join(base, "real")
+            estate = os.path.join(base, "estate")
+            os.makedirs(real)
+            os.makedirs(estate)
+            with open(os.path.join(estate, "app.py"), "w") as handle:
+                handle.write("PORT = 8080\n")
+            with open(os.path.join(real, "flow.toml"), "w") as handle:
+                handle.write('[repos]\nestate = "../estate"\n')
+            os.makedirs(os.path.join(real, "designs", "svc"))
+            with open(os.path.join(real, "designs", "svc", "design.md"), "w") as handle:
+                handle.write('+++\ntitle = "Service"\n+++\n\nBody.\n')
+            git(real, "init", "-q")
+            git(real, "add", "-A")
+            git(real, "commit", "-qm", "baseline")
+            link = os.path.join(base, "link")
+            os.symlink(real, link)
+            git(real, "worktree", "add", "-q", "-b", "slug",
+                os.path.join(real, ".worktrees", "slug"))
+            via = os.path.join(link, ".worktrees", "slug")
+            # git answers with the real path; a symlinked prefix (/private on
+            # macOS) must not leak into the caller's repo paths.
+            self.assertEqual(flow.repo_root(via), os.path.normpath(link))
+            cfg = flow.config(via)
+            self.assertEqual(flow.expand(via, cfg, "estate:app.py"),
+                             [os.path.join(estate, "app.py")])
+            self.assertTrue(flow.state_path(
+                link, os.path.join(real, "designs", "svc", "design.md")))
 
 
 if __name__ == "__main__":
