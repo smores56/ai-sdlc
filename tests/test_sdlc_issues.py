@@ -340,7 +340,9 @@ class GhTest(unittest.TestCase):
         env.pop("AI_SDLC_STATE", None)
         env["FAKE_GH_STATE"] = self.state
         env.update(extra_env or {})
-        return run_cli(args, env, stdin)
+        # Run from the temp root: a sibling state checkout beside this repo
+        # must not decide what a test reads.
+        return run_cli(args, env, stdin, cwd=self.root)
 
 
 class ListTest(GhTest):

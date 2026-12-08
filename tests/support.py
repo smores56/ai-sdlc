@@ -31,12 +31,13 @@ def write_script(bin_dir, name, source):
     return path
 
 
-def run_cli(args, env, stdin=None):
+def run_cli(args, env, stdin=None, cwd=None):
     return subprocess.run(
         [sys.executable, CLI, *args],
         capture_output=True,
         text=True,
         env=env,
         input=stdin,
+        cwd=cwd,
         stdin=subprocess.DEVNULL if stdin is None else None,
     )
