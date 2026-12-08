@@ -30,7 +30,17 @@ class HookTest(unittest.TestCase):
         self.state = os.path.join(self.tmp.name, "state")
         os.makedirs(os.path.join(self.state, "principles"))
         os.makedirs(os.path.join(self.state, "designs"))
-        self.write("flow.toml", '[repos]\ntool = "%s"\n[dream]\ngrace_hours = 0\n' % MODULE_DIR)
+        self.write("flow.toml", '[repos]\ntool = "%s"\nwork = "%s"\n[dream]\ngrace_hours = 0\n'
+                   % (MODULE_DIR, os.path.join(self.tmp.name, "work")))
+        # A scope repo the stamp freezes must be clean; the tool checkout is not.
+        self.work = os.path.join(self.tmp.name, "work")
+        os.makedirs(self.work)
+        with open(os.path.join(self.work, "app.py"), "w", encoding="utf-8") as handle:
+            handle.write("PORT = 8080\n")
+        git(self.work, "init", "-q")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", "base")
+
         self.write("principles/p.md", PRINCIPLE)
         self.write("designs/d.md", self.design())
 
@@ -43,11 +53,11 @@ class HookTest(unittest.TestCase):
 
     def design(self, verified=True):
         pin = flow.blob(os.path.join(self.state, "principles", "p.md"))
-        head = git(MODULE_DIR, "rev-parse", "--short", "HEAD").stdout.strip()
+        head = git(self.work, "rev-parse", "HEAD").stdout.strip()
         lines = ["+++", 'id = "design:d"', 'title = "D"', 'state = "current"',
-                 'scope = ["tool:sdlc_check.py"]']
+                 'scope = ["work:app.py"]']
         if verified:
-            lines.append('verified = { at = "2026-12-06", commits = { tool = "%s" } }'
+            lines.append('verified = { at = "2026-12-06", commits = { work = "%s" } }'
                          % head)
         lines += ['principles = { "principle:p" = "%s" }' % pin,
                   "", "[[claims]]", 'id = "C1"', 'text = "one parser"',
@@ -91,17 +101,17 @@ class HookTest(unittest.TestCase):
         shown = git(self.state, "show", "HEAD:designs/d.json").stdout
         state = json.loads(shown)
         self.assertIn("at", state["verified"])
-        self.assertEqual(state["verified"]["commits"].keys(), {"tool"})
+        self.assertEqual(state["verified"]["commits"].keys(), {"work"})
 
-    def test_stamp_records_the_tool_commit_under_the_hooks_git_dir(self):
+    def test_stamp_records_the_scope_commit_under_the_hooks_git_dir(self):
         self.write("designs/d.md", self.design(verified=False))
-        tool_head = git(MODULE_DIR, "rev-parse", "--short", "HEAD").stdout.strip()
-        state_head = git(self.state, "rev-parse", "--short", "HEAD").stdout.strip()
+        work_head = git(self.work, "rev-parse", "HEAD").stdout.strip()
+        state_head = git(self.state, "rev-parse", "HEAD").stdout.strip()
         result = self.commit("notes", git_dir=os.path.join(self.state, ".git"))
         self.assertEqual(result.returncode, 0, result.stderr)
         shown = json.loads(git(self.state, "show", "HEAD:designs/d.json").stdout)
-        self.assertEqual(shown["verified"]["commits"]["tool"], tool_head)
-        self.assertNotEqual(shown["verified"]["commits"]["tool"], state_head)
+        self.assertEqual(shown["verified"]["commits"]["work"], work_head)
+        self.assertNotEqual(shown["verified"]["commits"]["work"], state_head)
 
     def test_installer_refuses_a_non_state_directory(self):
         result = subprocess.run(["sh", os.path.join(MODULE_DIR, "hooks", "install.sh"),

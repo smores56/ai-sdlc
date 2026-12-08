@@ -121,7 +121,7 @@ class Fixture:
         self.write_state("principles/files.md", PRINCIPLE)
         self.pin = flow.blob(os.path.join(self.state, "principles", "files.md"))
         self.write_state("decisions/use-files.md", DECISION % {"pin": self.pin})
-        self.commits = {"code": git(self.code, "rev-parse", "--short", "HEAD")}
+        self.commits = {"code": git(self.code, "rev-parse", "HEAD")}
         self.extra = ""
         self.scope = scope
         self.write_design()
@@ -371,7 +371,7 @@ check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
         self.assertTrue(any("api" in reason for reason in why), why)
 
     def test_home_scope_ignores_the_state_tree(self):
-        self.f.commits = {"home": git(self.f.state, "rev-parse", "--short", "HEAD")}
+        self.f.commits = {"home": git(self.f.state, "rev-parse", "HEAD")}
         self.f.scope = '["**"]'
         self.f.write_design()
         self.f.write_state("principles/other/principle.md",
@@ -430,7 +430,7 @@ check = { kind = "file", path = "code:fast.py" }
             handle.write("FAST = 1\n")
         git(self.f.code, "add", "-A")
         git(self.f.code, "commit", "-qm", "fast")
-        self.f.commits = {"code": git(self.f.code, "rev-parse", "--short", "HEAD")}
+        self.f.commits = {"code": git(self.f.code, "rev-parse", "HEAD")}
         self.f.write_design()
         self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
         os.remove(os.path.join(self.f.code, "fast.py"))
@@ -576,7 +576,7 @@ Delta.
 
     def test_stamp_records_the_commit_and_clears_scope_drift(self):
         self.f.commit(self.f.code, "PORT = 9090\n")
-        head = git(self.f.code, "rev-parse", "--short", "HEAD")
+        head = git(self.f.code, "rev-parse", "HEAD")
         commits = "{ " + ", ".join('"%s" = "%s"' % (k, v)
                                    for k, v in self.f.commits.items()) + " }"
         self.f.write_state("designs/svc.md",

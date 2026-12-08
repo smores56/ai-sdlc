@@ -853,8 +853,13 @@ def run_check(root, cfg, check):
             if repo is None:
                 raise CheckError("repo %r is not in flow.toml" % check["repo"])
             cwd = repo
-        proc = subprocess.run(shlex.split(check["run"]), cwd=cwd,
-                              capture_output=True, text=True)
+        timeout = float((cfg.get("claims") or {}).get("cmd_timeout", 120))
+        try:
+            proc = subprocess.run(shlex.split(check["run"]), cwd=cwd,
+                                  capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # A claim that hangs must not hang the commit that runs it.
+            return False, "timed out after %gs: %s" % (timeout, check["run"])
         return proc.returncode == 0, "exit %d: %s" % (proc.returncode, check["run"])
     if kind == "judgement":
         return bool(check.get("evidence")), "judgement: %s" % str(check.get("evidence"))[:60]
@@ -1167,16 +1172,23 @@ def stamp(root, cfg, nodes, claims, found):
             continue
         if not all(ok is True for _, ok, _ in results):
             continue
-        commits, missing = {}, []
+        commits, missing, dirty = {}, [], []
         for entry in node.data.get("scope") or []:
             name, repo, _ = resolve(root, cfg, entry)
-            head = git(repo, "rev-parse", "--short", "HEAD") if repo else None
+            head = git(repo, "rev-parse", "HEAD") if repo else None
             if not name or not head:
                 missing.append(str(name or entry))
+            elif git(repo, "status", "--porcelain"):
+                # A stamp freezes a commit; uncommitted edits have no commit yet.
+                dirty.append(str(name))
             else:
                 commits[name] = head
         if missing:
             why.append("%s: unresolved scope repo(s) %s" % (node.id, ", ".join(missing)))
+            continue
+        if dirty:
+            why.append("%s: uncommitted changes in %s; not stamped"
+                       % (node.id, ", ".join(dirty)))
             continue
         try:
             write_state(node.path, {"verified": {"at": today, "commits": commits}})
@@ -1195,6 +1207,8 @@ def main(argv=None):
     ver = sub.add_parser("verify")
     ver.add_argument("--root", default=argparse.SUPPRESS)
     ver.add_argument("--stamp", action="store_true")
+    ver.add_argument("--paths", action="store_true",
+                     help="with --stamp, print the state files written, one per line")
     drm = sub.add_parser("dream")
     drm.add_argument("--root", default=argparse.SUPPRESS)
     drm.add_argument("--message", action="store_true",
@@ -1217,7 +1231,7 @@ def main(argv=None):
     nodes, parse_findings = load(root)
     designs = [n for n in nodes.values() if n.kind == "design"]
 
-    if not designs:
+    if not designs and not (args.command == "verify" and args.stamp and args.paths):
         print("flow: no designs under %s" % root)
 
     if args.command == "check":
@@ -1229,13 +1243,20 @@ def main(argv=None):
     if args.command == "verify":
         found = parse_findings + structural(root, cfg, nodes)
         claims = verify(root, cfg, nodes)
-        for node, cid, ok, detail in claims:
-            print("%-4s %-12s %s" % ("ok" if ok else "FAIL", cid, detail))
+        quiet = args.stamp and args.paths
+        if not quiet:
+            for node, cid, ok, detail in claims:
+                print("%-4s %-12s %s" % ("ok" if ok else "FAIL", cid, detail))
         if args.stamp:
             stamped, why = stamp(root, cfg, nodes, claims, found)
             for reason in why:
                 print(reason, file=sys.stderr)
-            print("\nstamped: %s" % (", ".join(stamped) if stamped else "none"))
+            if args.paths:
+                for node_id in stamped:
+                    node = nodes[node_id]
+                    print(os.path.relpath(state_file(node.path), root))
+            else:
+                print("\nstamped: %s" % (", ".join(stamped) if stamped else "none"))
         return 0 if all(ok is True for _, _, ok, _ in claims) and not any(
             f.level == "error" for f in found) else 1
 
