@@ -274,19 +274,19 @@ def git_commit(root, *args):
 
 
 def cmd_check(args):
-    argv = ["--root", args.root, "check"]
+    argv = ["--root", state_root(args.root), "check"]
     return sdlc_check.main(argv)
 
 
 def cmd_verify(args):
-    argv = ["--root", args.root, "verify"]
+    argv = ["--root", state_root(args.root), "verify"]
     if args.stamp:
         argv.append("--stamp")
     return sdlc_check.main(argv)
 
 
 def cmd_dream(args):
-    argv = ["--root", args.root, "dream"]
+    argv = ["--root", state_root(args.root), "dream"]
     if args.message:
         argv.append("--message")
     return sdlc_check.main(argv)
