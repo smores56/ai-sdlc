@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ai-sdlc"
 version = "0.1.0"
-description = "Stateless SDLC CLI over GitHub Issues and a file state tree"
+description = "One sdlc CLI and a stdlib checker over a state tree that is the ledger"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
