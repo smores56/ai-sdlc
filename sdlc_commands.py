@@ -433,6 +433,75 @@ def pick_next(nodes):
     return chosen[0][3]
 
 
+def _principle_slug(path):
+    """`principles/<slug>/principle.md` -> `<slug>`."""
+    return os.path.basename(os.path.dirname(os.path.abspath(path)))
+
+
+def cmd_promote(args):
+    """Move a proposal into principles/ and re-address every pin of it."""
+    from sdlc_issues import tree_root_arg
+
+    root = tree_root_arg(getattr(args, "root", None))
+    proposed = os.path.join(root, "principles", "proposed")
+    key = args.principle.split(":", 1)[-1]
+    source = next((path for path in (
+        os.path.join(proposed, key + ".md"),
+        os.path.join(proposed, key, "principle.md"),
+    ) if os.path.isfile(path)), None)
+    if source is None:
+        raise CliError("no proposal %r under %s" % (key, proposed))
+
+    data, body = sdlc_check.parse(source)
+    replaces = data.get("replaces")
+    target = os.path.join(root, "principles", key, "principle.md")
+    if isinstance(replaces, str) and replaces:
+        target = os.path.join(root, replaces)
+        if not os.path.isfile(target):
+            raise CliError("%s replaces %s, which does not exist" % (source, replaces))
+    data.pop("id", None)
+    data.pop("replaces", None)
+
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write(sdlc_check.frontmatter_text(data, body))
+    if os.path.abspath(source) != os.path.abspath(target):
+        os.remove(source)
+    return _repin(root, target, replaces)
+
+
+def _repin(root, target, replaced):
+    """Point every pin at the promoted bytes; keep the prose as it stands."""
+    new_id = "principle:" + _principle_slug(target)
+    old_id = None
+    if isinstance(replaced, str) and replaced:
+        old_id = "principle:" + os.path.basename(os.path.dirname(replaced))
+    moved = sdlc_check.blob(target)
+    nodes, _ = sdlc_check.load(root)
+    repinned = 0
+    for node in nodes.values():
+        data, body = sdlc_check.parse(node.path)
+        pins = data.get("principles")
+        if not isinstance(pins, dict):
+            continue
+        changed = False
+        if old_id and old_id != new_id and old_id in pins:
+            pins[new_id] = moved
+            del pins[old_id]
+            changed = True
+        elif new_id in pins and pins[new_id] != moved:
+            pins[new_id] = moved
+            changed = True
+        if changed:
+            with open(node.path, "w", encoding="utf-8") as handle:
+                handle.write(sdlc_check.frontmatter_text(data, body))
+            repinned += 1
+    sdlc_check.git(root, "add", "-A")
+    print("promoted %s to %s; repinned %d node(s)"
+          % (new_id, os.path.relpath(target, root), repinned))
+    return 0
+
+
 def cmd_next(args):
     from sdlc_issues import (
         GH, TUI_STATE_TERMINAL, acceptance_problems, approval_state,
@@ -586,6 +655,12 @@ def build_parser():
     p.add_argument("--message", action="store_true",
                    help="print the one-line commit subject that records this pass")
     p.set_defaults(fn=cmd_dream)
+
+    p = sub.add_parser("promote", help="move a proposed principle into principles/")
+    p.add_argument("principle", help="proposal slug or principle:<slug>")
+    p.add_argument("--root", default=argparse.SUPPRESS,
+                   help="state tree (default: the cwd)")
+    p.set_defaults(fn=cmd_promote)
 
     p = sub.add_parser("status", help="approval and task state of a feature")
     feature_arg(p)

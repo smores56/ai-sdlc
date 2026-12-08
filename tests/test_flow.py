@@ -117,7 +117,7 @@ class Fixture:
             git(repo, "commit", "-qm", "baseline")
         self.write_state("flow.toml",
                          '[repos]\ncode = "../code"\napi = "../api"\n'
-                         '[dream]\nstale_days = 9999\ngrace_hours = 0\n')
+                         '[dream]\nstale_days = 9999\n')
         self.write_state("principles/files.md", PRINCIPLE)
         self.pin = flow.blob(os.path.join(self.state, "principles", "files.md"))
         self.write_state("decisions/use-files.md", DECISION % {"pin": self.pin})
@@ -245,10 +245,12 @@ check = { kind = "file", path = "" }
         self.f.write_design()
         self.assertIn("claim-uncheckable", self.f.codes())
 
-    def test_a_failing_claim_is_pending_inside_the_grace_window(self):
-        self.f.write_state("flow.toml",
-                           '[repos]\ncode = "../code"\napi = "../api"\n'
-                           '[dream]\nstale_days = 9999\ngrace_hours = 24\n')
+    def no_unfinished_feature(self):
+        """Park the fixture's feature so nothing is building design:svc."""
+        text = (FEATURE % {"lands": ""}).replace('status = "active"', 'status = "review"')
+        self.f.write_state("features/fast/feature.md", text)
+
+    def test_a_failing_claim_is_pending_while_a_feature_targets_the_design(self):
         self.f.commits = {}
         self.f.write_design()
         git(self.f.state, "add", "-A")
@@ -259,7 +261,8 @@ check = { kind = "file", path = "" }
         self.assertNotIn("claim-false", codes)
         self.assertEqual(flow.main(["--root", self.f.state, "dream"]), 0)
 
-    def test_a_failing_claim_goes_false_after_the_grace_window(self):
+    def test_a_failing_claim_is_drift_when_no_feature_is_building_the_design(self):
+        self.no_unfinished_feature()
         self.f.commit(self.f.code, "PORT = 9090\n")
         self.assertIn("claim-false", self.f.codes())
         self.assertNotIn("claim-pending", self.f.codes())
@@ -335,6 +338,7 @@ check = { kind = "grep", pattern = "a(b", path = "code:app.py" }
     # drift
 
     def test_claim_false_when_the_world_moves(self):
+        self.no_unfinished_feature()
         self.f.commit(self.f.code, "PORT = 9090\n")
         self.assertIn("claim-false", self.f.codes())
 

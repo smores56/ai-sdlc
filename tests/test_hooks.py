@@ -76,11 +76,11 @@ class HookTest(unittest.TestCase):
         git(self.state, "add", "-A", extra_env=extra)
         return git(self.state, "commit", "-qm", message, check=False, extra_env=extra)
 
-    def test_a_principle_edit_is_refused(self):
+    def test_a_principle_edit_is_refused_by_the_pin(self):
         self.write("principles/p.md", PRINCIPLE + "\nMore.\n")
         result = self.commit("edit principle")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("principles/proposed/", result.stderr)
+        self.assertIn("pin-drift", result.stderr)
         self.assertIn("principle", result.stderr)
 
     def test_a_proposal_is_allowed(self):

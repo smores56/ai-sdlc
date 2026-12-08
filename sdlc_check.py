@@ -511,8 +511,12 @@ def pins(root, nodes, found, node, field="principles"):
                 % (node.id, ref, str(sha)[:12], actual[:12]), node.path, node.id))
 
 
-def grace_hours(cfg):
-    return float((cfg.get("dream") or {}).get("grace_hours", 24))
+def targeting(nodes, design_id):
+    """True while a proposed or active feature is building this design's claims."""
+    return any(node.kind == "feature"
+               and node.data.get("status") in ("proposed", "active")
+               and design_id in (node.data.get("targets") or [])
+               for node in nodes.values())
 
 
 def design_age_hours(root, path):
@@ -684,6 +688,17 @@ def structural(root, cfg, nodes):
                     found.append(Finding("claim-unproven", "warn",
                                          "claim %s is judgement with no evidence" % cid,
                                          node.path, node.id))
+                if kind == "cmd":
+                    run = check.get("run")
+                    allowed = (cfg.get("claims") or {}).get("cmd_allow") or []
+                    if not (isinstance(run, str) and run.strip()):
+                        found.append(Finding("claim-uncheckable", "error",
+                                             "claim %s has no run" % cid, node.path, node.id))
+                    elif not cmd_allowed(run, allowed):
+                        found.append(Finding(
+                            "claim-unallowed", "error",
+                            "claim %s runs %r, not under [claims] cmd_allow"
+                            % (cid, run), node.path, node.id))
                 if kind == "cmd" and check.get("repo") and resolve(
                         root, cfg, "%s:x" % check["repo"])[0] is None:
                     found.append(Finding("scope-repo-unknown", "error",
@@ -833,6 +848,13 @@ def structural(root, cfg, nodes):
     return found
 
 
+def cmd_allowed(run, allowed):
+    """A claim may run only a command whose prefix the tree allows."""
+    return any(isinstance(prefix, str) and prefix
+               and (run == prefix or run.startswith(prefix + " "))
+               for prefix in allowed)
+
+
 def run_check(root, cfg, check):
     kind = check.get("kind")
     if kind == "grep":
@@ -853,6 +875,8 @@ def run_check(root, cfg, check):
             if repo is None:
                 raise CheckError("repo %r is not in flow.toml" % check["repo"])
             cwd = repo
+        if not cmd_allowed(check["run"], (cfg.get("claims") or {}).get("cmd_allow") or []):
+            raise CheckError("command is not under [claims] cmd_allow: %r" % check["run"])
         timeout = float((cfg.get("claims") or {}).get("cmd_timeout", 120))
         try:
             proc = subprocess.run(shlex.split(check["run"]), cwd=cwd,
@@ -978,16 +1002,12 @@ def dream(root, cfg, nodes):
             found.append(Finding("claim-error", "error", "claim %s: %s" % (cid, detail),
                                  node.path, node.id))
         elif not ok:
-            # Grace is for a projection that has never been verified: state may
-            # lead code. Once a design is verified, a failing claim is drift.
-            window = grace_hours(cfg)
-            age = design_age_hours(root, node.path)
-            verified = (node.data.get("verified") or {}).get("commits") or {}
-            if not verified and age is not None and age < window:
-                found.append(Finding(
-                    "claim-pending", "warn",
-                    "claim %s pending (%dh of %gh grace): %s"
-                    % (cid, age, window, detail), node.path, node.id))
+            # State may lead code only while someone is building it: a failing
+            # claim is pending while an unfinished feature targets the design.
+            if targeting(nodes, node.id):
+                found.append(Finding("claim-pending", "warn",
+                                     "claim %s pending (%s is being built): %s"
+                                     % (cid, node.id, detail), node.path, node.id))
             else:
                 found.append(Finding("claim-false", "error",
                                      "claim %s false: %s" % (cid, detail),

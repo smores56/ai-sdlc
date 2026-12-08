@@ -99,7 +99,7 @@ class StampSafetyTest(unittest.TestCase):
 
     def test_a_hanging_cmd_claim_times_out(self):
         with tempfile.TemporaryDirectory() as root:
-            cfg = {"repos": {}, "claims": {"cmd_timeout": 1}}
+            cfg = {"repos": {}, "claims": {"cmd_timeout": 1, "cmd_allow": ["sleep"]}}
             ok, detail = flow.run_check(
                 root, cfg, {"kind": "cmd", "run": "sleep 5"})
             self.assertFalse(ok)
