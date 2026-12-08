@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""sdlc - the single command surface.
+"""sdlc - the single command surface over the state tree.
 
-Tree commands live here; issue-backed commands still live in sdlc_issues until
-their backends move, and are imported lazily on the branch that reaches them.
+Two modules: `sdlc_check.py` is the stdlib-only checker the pre-commit hook
+imports, and this file is the commands module. Nothing here reads GitHub; the
+tree is the ledger.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+from collections import namedtuple
 
 import sdlc_check
 
-DELEGATED = (
-    "new", "task", "approve", "complete", "cancel", "tui",
+TERMINAL_TASK_STATUSES = ("done", "abandoned")
+UNFINISHED_FEATURE_STATUSES = ("proposed", "active", "review")
+
+REVDIFF_NOTE_RE = re.compile(
+    r"^## (?P<file>.+?):(?P<start>\d+)(?:-(?P<end>\d+))? \((?P<type>\+|-| )\)$"
+)
+REVDIFF_FILE_RE = re.compile(r"^## (?P<file>.+) \(file-level\)$")
+
+ReviewNote = namedtuple("ReviewNote", "file start end text")
+Approval = namedtuple("Approval", "state approver")
+
+_CONTROL = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
 )
 
 
@@ -24,185 +40,137 @@ class CliError(Exception):
     pass
 
 
-def cmd_check(args):
-    return sdlc_check.main(["--root", args.root, "check"])
+def clean(value):
+    return _CONTROL.sub("", value) if isinstance(value, str) else value
 
 
-def cmd_verify(args):
-    argv = ["--root", args.root, "verify"]
-    if args.stamp:
-        argv.append("--stamp")
-    return sdlc_check.main(argv)
+def one_line(value):
+    return clean(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
-def cmd_dream(args):
-    argv = ["--root", args.root, "dream"]
-    if args.message:
-        argv.append("--message")
-    return sdlc_check.main(argv)
+# --- the tree ----------------------------------------------------------------
 
 
-def cmd_list(args):
-    from sdlc_issues import (
-        approval_state, clean, display_status, feature_issues, labels_of,
-        one_line, path_row, repo_names, selected_repo, summary,
-        tree_approval_state, tree_root,
+def state_root(value=None):
+    """`--root` when given, else $AI_SDLC_STATE, else the cwd's tree."""
+    if value:
+        root = sdlc_check.state_root(os.path.abspath(value))[0]
+        if root is None:
+            raise CliError("no state tree at %s" % value)
+        return root
+    named = os.environ.get("AI_SDLC_STATE")
+    if named and sdlc_check.is_state_tree(named):
+        return os.path.abspath(named)
+    root = sdlc_check.state_root(os.getcwd())[0]
+    if root is None:
+        raise CliError("no state tree found; pass --root or set AI_SDLC_STATE")
+    return root
+
+
+def find_feature(root, key):
+    nodes, _ = sdlc_check.load(root)
+    matches = [
+        node for node in nodes.values()
+        if node.kind == "feature" and (node.id == key or node.id == "feature:" + key)
+    ]
+    if len(matches) > 1:
+        raise CliError("feature %r is ambiguous in %s: %s"
+                       % (key, root, ", ".join(sorted(node.id for node in matches))))
+    return matches[0] if matches else None
+
+
+def resolve_feature(key, root):
+    feature = find_feature(root, key)
+    if feature is None:
+        raise CliError("no feature %r in the state tree at %s" % (key, root))
+    return feature
+
+
+def approver(path):
+    if not path:
+        return None
+    output = sdlc_check.git(os.path.dirname(path), "log", "-1", "--format=%an %cs", "--",
+                            os.path.basename(path))
+    return output.strip() if output else None
+
+
+def approval_state(feature):
+    ok = sdlc_check.valid_approval(feature.data.get("approval"))
+    return Approval("approved" if ok else "missing", approver(feature.path))
+
+
+def approval_at(feature):
+    record = feature.data.get("approval")
+    return record["at"] if sdlc_check.valid_approval(record) else None
+
+
+def approval_mismatch(feature):
+    record = feature.data.get("approval")
+    if not sdlc_check.valid_approval(record):
+        return None
+    try:
+        current = sdlc_check.approval_sha(feature.path)
+    except OSError as exc:
+        raise CliError("cannot hash %s: %s" % (feature.path, exc))
+    return (record["sha"], current) if current != record["sha"] else None
+
+
+def targets(feature):
+    return [ref for ref in (feature.data.get("targets") or []) if isinstance(ref, str)]
+
+
+def task_record(task):
+    return {
+        "id": task.id,
+        "title": task.data.get("title") or "",
+        "status": task.data.get("status") or "",
+        "blocked_by": [ref for ref in (task.data.get("blocked_by") or [])
+                       if isinstance(ref, str)],
+    }
+
+
+def task_index(nodes):
+    return {node.id: task_record(node) for node in nodes.values() if node.kind == "task"}
+
+
+def feature_tasks(feature, nodes):
+    return sorted(
+        (node for node in nodes.values()
+         if node.kind == "task" and sdlc_check.task_feature_id(node.path) == feature.id),
+        key=lambda node: node.path,
     )
 
-    repo = selected_repo(args)
-    if repo is None:
-        root = tree_root()
-        nodes, _ = sdlc_check.load(root)
-        features = sorted(
-            (node for node in nodes.values() if node.kind == "feature"),
-            key=lambda node: node.id,
-        )
-        if args.format == "path":
-            for feature in features:
-                print("\t".join([
-                    feature.id,
-                    one_line(feature.data.get("title") or ""),
-                    feature.data.get("status") or "?",
-                    clean(feature.path),
-                ]))
-            return
-        if args.format == "json":
-            rows = []
-            for feature in features:
-                rows.append({
-                    "id": feature.id,
-                    "number": None,
-                    "url": None,
-                    "title": feature.data.get("title") or "",
-                    "status": feature.data.get("status") or "?",
-                    "repo": None,
-                    "state": None,
-                    "approval": tree_approval_state(feature).state,
-                })
-            print(json.dumps(rows, indent=2))
-            return
-        for feature in features:
-            status = feature.data.get("status") or "?"
-            suffix = "+approved" if tree_approval_state(feature).state == "approved" else "+unapproved"
-            print("%s [%s] %s" % (
-                feature.id,
-                status + suffix,
-                one_line(feature.data.get("title") or ""),
-            ))
-        return
-    features = feature_issues(repo, all_states=args.all)
-    if args.format == "path":
-        for feature in features:
-            print(path_row(feature))
-        return
-    if args.format == "json":
-        rows = []
-        for feature in features:
-            number, title, status, repo = summary(feature)
-            rows.append(
-                {
-                    "id": str(number),
-                    "number": number,
-                    "title": title,
-                    "status": status,
-                    "repo": repo,
-                    "state": feature.get("state"),
-                    "approval": approval_state(feature).state,
-                    "url": feature.get("url"),
-                }
-            )
-        print(json.dumps(rows, indent=2))
-        return
-    for feature in features:
-        labels = labels_of(feature)
-        status = display_status(feature)
-        if "status:needs-reapproval" in labels:
-            status += "+needs-reapproval"
-        elif "status:approved" in labels:
-            status += "+approved"
-        print(
-            "#%d [%s] %s %s"
-            % (
-                feature["number"],
-                status,
-                repo_names(feature) or "-",
-                one_line(feature.get("title") or ""),
-            )
-        )
+
+def task_status(task, tasks_by_id):
+    status = task.get("status") or "proposed"
+    if status not in TERMINAL_TASK_STATUSES:
+        for ref in task.get("blocked_by") or []:
+            if (tasks_by_id.get(ref) or {}).get("status") not in TERMINAL_TASK_STATUSES:
+                return "blocked"
+    return status
 
 
-def cmd_show(args):
-    from sdlc_issues import (
-        clean, comment_author, comment_date, one_line, resolve_feature,
-        resolve_tree_feature, selected_repo, tree_approval_at,
-        tree_approval_state, tree_feature_tasks, tree_targets, tree_task_index,
-        tree_task_record, tree_root, tui_state_task_status,
-    )
+def write_state(path, values):
+    try:
+        sdlc_check.write_state(path, values)
+    except (sdlc_check.FrontmatterError, OSError) as exc:
+        raise CliError("cannot write %s: %s" % (path, exc))
 
-    repo = selected_repo(args)
-    if repo is None:
-        root = getattr(args, "root", None) or tree_root()
-        _, feature = resolve_tree_feature(args.feature, root)
-        nodes, _ = sdlc_check.load(root)
-        approval = tree_approval_state(feature)
-        print("path: %s" % feature.path)
-        print("status=%s targets=%s approval=%s approved_at=%s approved_by=%s" % (
-            feature.data.get("status") or "?",
-            ", ".join(tree_targets(feature)) or "-",
-            approval.state,
-            tree_approval_at(feature) or "-",
-            approval.approver or "-",
-        ))
-        print(clean(feature.body))
-        print_reviews(feature, full=getattr(args, "reviews", False))
-        print("\n--- tasks ---")
-        tasks_by_id = tree_task_index(nodes)
-        tasks = tree_feature_tasks(feature, nodes)
-        if not tasks:
-            print("(no tasks)")
-        for task in tasks:
-            record = tree_task_record(task)
-            print("%s [%s] %s  <- %s" % (
-                task.id,
-                tui_state_task_status(record, tasks_by_id),
-                one_line(record["title"]),
-                ", ".join(record["blocked_by"]) or "-",
-            ))
-            print("  path: %s" % task.path)
-        return
-    feature = resolve_feature(repo, args.feature)
-    print(clean(feature.get("body") or ""))
-    print("\n--- comments ---")
-    comments = feature.get("comments") or []
-    if not comments:
-        print("(no comments)")
-    for comment in comments:
-        print(
-            "\n[%s @ %s]\n%s"
-            % (
-                clean(comment_author(comment)),
-                clean(comment_date(comment)),
-                clean((comment.get("body") or "").strip()),
-            )
-        )
+
+# --- reviews -----------------------------------------------------------------
 
 
 def feature_reviews(feature):
-    """The review notes currently on disk for a tree feature, oldest first."""
     directory = os.path.join(os.path.dirname(feature.path), "reviews")
     try:
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return []
-    return [
-        os.path.join(directory, name)
-        for name in names
-        if name.endswith(".md") and not name.startswith(".")
-    ]
+    return [os.path.join(directory, name) for name in names
+            if name.endswith(".md") and not name.startswith(".")]
 
 
 def review_summary(path):
-    """The timestamp stem and the first non-empty content line of a notes file."""
     timestamp = os.path.splitext(os.path.basename(path))[0]
     first = ""
     with open(path, encoding="utf-8", errors="ignore") as handle:
@@ -228,176 +196,181 @@ def print_reviews(feature, full=False):
                 print("\n[%s]\n%s" % (path, handle.read().rstrip()))
 
 
+def parse_revdiff_annotations(text):
+    """Parse revdiff's `## file:line (type)` records into anchored notes."""
+    notes = []
+    current = None
+    for raw in (text or "").split("\n"):
+        note_match = REVDIFF_NOTE_RE.match(raw)
+        file_match = None if note_match else REVDIFF_FILE_RE.match(raw)
+        if note_match or file_match:
+            parsed = note_match or file_match
+            current = {
+                "file": parsed.group("file"),
+                "start": int(note_match.group("start")) if note_match else None,
+                "end": int(note_match.group("end"))
+                if note_match and note_match.group("end") else None,
+                "lines": [],
+            }
+            notes.append(current)
+        elif current is not None:
+            # revdiff prefixes body lines that would look like a record header.
+            escaped = raw.startswith(" ") and raw[1:].lstrip(" ").startswith("## ")
+            current["lines"].append(raw[1:] if escaped else raw)
+    for note in notes:
+        lines = note["lines"]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        note["text"] = "\n".join(line.rstrip() for line in lines).strip()
+    return [ReviewNote(note["file"], note["start"], note["end"], note["text"])
+            for note in notes]
+
+
+def review_quote(note, body_lines, limit=20):
+    """Quote the reviewed body lines; anchors are advisory, the quote is exact."""
+    if not note.start:
+        return None
+    start = max(note.start, 1)
+    end = min(note.end or start, len(body_lines))
+    if start > end:
+        return None
+    picked = body_lines[start - 1:end][:limit]
+    quoted = "\n".join("> " + clean(line) for line in picked)
+    if end - start + 1 > limit:
+        quoted += "\n> …"
+    return quoted
+
+
+def render_review(title, body, notes, label):
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    body_lines = body.split("\n")
+    blocks = []
+    for note in notes:
+        if note.start and note.end and note.end != note.start:
+            location = "lines %d–%d" % (note.start, note.end)
+        elif note.start:
+            location = "line %d" % note.start
+        else:
+            location = "file"
+        block = ["### %s" % location]
+        quote = review_quote(note, body_lines)
+        if quote:
+            block += ["", quote]
+        block += ["", clean(note.text)]
+        blocks.append("\n".join(block))
+    subject = "## Review — %s %s (design sha256:%s)" % (
+        label, one_line(title), digest[:12])
+    return "\n\n".join([subject] + blocks) + "\n"
+
+
 def git_commit(root, *args):
-    """Run git in the state checkout; a failure is a CliError carrying its stderr."""
-    proc = subprocess.run(
-        ["git", "-C", root, *args], capture_output=True, text=True
-    )
+    proc = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
     if proc.returncode != 0:
         raise CliError(proc.stderr.strip() or "git %s failed" % args[0])
     return proc.stdout.strip()
 
 
-def cmd_review(args):
-    from sdlc_issues import (
-        CliError as IssuesCliError, parse_revdiff_annotations, render_review,
-        resolve_tree_feature, tree_root,
-    )
+# --- commands ----------------------------------------------------------------
 
-    try:
-        root = getattr(args, "root", None) or tree_root()
-        _, feature = resolve_tree_feature(args.feature, root)
-    except IssuesCliError as exc:
-        raise CliError(str(exc))
 
-    slug = feature.id.split(":", 1)[1]
-    name = "%s.md" % slug
-    body = feature.body
-    env = {key: value for key, value in os.environ.items() if key != "REVDIFF_OUTPUT"}
-    try:
-        proc = subprocess.run(
-            ["revdiff", "--stdin", "--stdin-name", name, "--no-tree", "--wrap"],
-            input=body,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        )
-    except FileNotFoundError:
-        raise CliError("revdiff not found on PATH")
-    if proc.returncode not in (0, 10):
-        raise CliError("revdiff exited %d" % proc.returncode)
+def cmd_check(args):
+    argv = ["--root", args.root, "check"]
+    return sdlc_check.main(argv)
 
-    notes = parse_revdiff_annotations(proc.stdout)
-    anchored = sorted({note.file for note in notes if note.file != name})
-    if anchored:
-        raise CliError(
-            "revdiff anchored to %s, not %s: the body parsed as a diff"
-            % (", ".join(anchored), name)
-        )
-    if not notes:
-        print("no review notes (annotate in revdiff, then quit with q)")
+
+def cmd_verify(args):
+    argv = ["--root", args.root, "verify"]
+    if args.stamp:
+        argv.append("--stamp")
+    return sdlc_check.main(argv)
+
+
+def cmd_dream(args):
+    argv = ["--root", args.root, "dream"]
+    if args.message:
+        argv.append("--message")
+    return sdlc_check.main(argv)
+
+
+def cmd_list(args):
+    root = state_root(getattr(args, "root", None))
+    nodes, _ = sdlc_check.load(root)
+    features = sorted((n for n in nodes.values() if n.kind == "feature"),
+                      key=lambda n: n.id)
+    if not args.all:
+        features = [n for n in features if n.data.get("status") != "abandoned"]
+    if args.format == "path":
+        for feature in features:
+            print("\t".join([feature.id, one_line(feature.data.get("title") or ""),
+                             feature.data.get("status") or "?", clean(feature.path)]))
         return
-
-    rendered = render_review(
-        0, feature.data.get("title") or "", body, notes, label=feature.id
-    )
-    if args.dry_run:
-        print(rendered, end="")
+    if args.format == "json":
+        print(json.dumps([{
+            "id": feature.id,
+            "title": feature.data.get("title") or "",
+            "status": feature.data.get("status") or "?",
+            "approval": approval_state(feature).state,
+            "path": feature.path,
+        } for feature in features], indent=2))
         return
-
-    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
-        "%Y-%m-%dT%H-%M-%SZ"
-    )
-    git_commit(root, "rev-parse", "--git-dir")
-    directory = os.path.join(os.path.dirname(feature.path), "reviews")
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, "%s.md" % timestamp)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(rendered)
-
-    git_commit(root, "add", path)
-    git_commit(root, "commit", "-m", "docs(reviews): %s %s" % (slug, timestamp))
-    commit = git_commit(root, "rev-parse", "HEAD")
-    print("wrote %s" % path)
-    print("committed %s" % commit)
+    for feature in features:
+        suffix = "+approved" if approval_state(feature).state == "approved" else "+unapproved"
+        print("%s [%s] %s" % (feature.id,
+                              (feature.data.get("status") or "?") + suffix,
+                              one_line(feature.data.get("title") or "")))
 
 
-def status_lines(feature, tasks):
-    from sdlc_issues import (
-        approval_state, clean, comment_author, comment_date, labels_of,
-        one_line, open_blockers, task_counts, task_state,
-    )
-
+def cmd_show(args):
+    root = state_root(getattr(args, "root", None))
+    feature = resolve_feature(args.feature, root)
+    nodes, _ = sdlc_check.load(root)
     approval = approval_state(feature)
-    open_count, ready_count, blocked_count = task_counts(tasks)
-    lines = [
-        "#%d %s" % (feature["number"], one_line(feature.get("title") or "")),
-        "state=%s labels=%s" % (
-            feature.get("state"),
-            one_line(",".join(sorted(labels_of(feature)))),
-        ),
-        "design_sha256=%s" % (approval.design or "-"),
-        "approved_sha256=%s" % (approval.approved or "-"),
-        "criteria_sha256=%s" % (approval.criteria or "-"),
-        "approved_criteria_sha256=%s" % (approval.approved_criteria or "-"),
-        "approved_by=%s" % clean(comment_author(approval.comment)),
-        "approved_at=%s" % clean(comment_date(approval.comment)),
-        "approval=%s" % approval.state,
-    ]
-    if approval.state == "stale":
-        lines.append(
-            "WARN: approval no longer matches; re-approval required (%s)"
-            % clean(approval.reason)
-        )
-    elif approval.state == "unsealed":
-        lines.append(
-            "WARN: approval has no criteria hash (legacy); re-approval seals it (%s)"
-            % clean(approval.reason)
-        )
-    elif approval.state == "missing":
-        lines.append("WARN: no recorded approval (%s)" % clean(approval.reason))
-    lines.append("tasks: open=%d ready=%d blocked=%d" % (open_count, ready_count, blocked_count))
+    print("path: %s" % feature.path)
+    print("status=%s targets=%s approval=%s approved_at=%s approved_by=%s" % (
+        feature.data.get("status") or "?",
+        ", ".join(targets(feature)) or "-",
+        approval.state,
+        approval_at(feature) or "-",
+        approval.approver or "-",
+    ))
+    print(clean(feature.body))
+    print_reviews(feature, full=getattr(args, "reviews", False))
+    print("\n--- tasks ---")
+    tasks_by_id = task_index(nodes)
+    tasks = feature_tasks(feature, nodes)
+    if not tasks:
+        print("(no tasks)")
     for task in tasks:
-        blockers = open_blockers(task)
-        suffix = " blocked_by=%s" % [node["number"] for node in blockers] if blockers else ""
-        lines.append("  #%d [%s] %s%s" % (
-            task["number"], task_state(task), one_line(task.get("title") or ""), suffix))
-    return lines
-
-
-def tree_status_lines(feature, tasks, tasks_by_id):
-    from sdlc_issues import (
-        TUI_STATE_TERMINAL, one_line, tree_approval_at, tree_approval_state,
-        tree_targets, tree_task_record, tui_state_task_status,
-    )
-
-    approval = tree_approval_state(feature)
-    statuses = [(task, tui_state_task_status(tree_task_record(task), tasks_by_id))
-                for task in tasks]
-    open_count = sum(1 for _, status in statuses if status not in TUI_STATE_TERMINAL)
-    ready_count = sum(1 for _, status in statuses if status == "todo")
-    blocked_count = sum(1 for _, status in statuses if status == "blocked")
-    lines = [
-        "%s %s" % (feature.id, one_line(feature.data.get("title") or "")),
-        "status=%s" % (feature.data.get("status") or "?"),
-        "targets=%s" % (", ".join(tree_targets(feature)) or "-"),
-        "approval=%s" % approval.state,
-        "approved_at=%s" % (tree_approval_at(feature) or "-"),
-        "approved_by=%s" % (approval.approver or "-"),
-        "tasks: open=%d ready=%d blocked=%d" % (open_count, ready_count, blocked_count),
-    ]
-    for task, status in statuses:
-        record = tree_task_record(task)
-        lines.append("  %s [%s] %s blocked_by=%s" % (
-            task.id,
-            status,
-            one_line(record["title"]),
-            ", ".join(record["blocked_by"]) or "-",
-        ))
-    return lines
+        record = task_record(task)
+        print("%s [%s] %s  <- %s" % (
+            task.id, task_status(record, tasks_by_id), one_line(record["title"]),
+            ", ".join(record["blocked_by"]) or "-"))
+        print("  path: %s" % task.path)
 
 
 def cmd_status(args):
-    from sdlc_issues import (
-        GH, resolve_number, resolve_tree_feature, selected_repo, sub_tasks,
-        tree_feature_tasks, tree_root, tree_task_index,
-    )
-
-    repo = selected_repo(args)
-    if repo is None:
-        root = tree_root()
-        _, feature = resolve_tree_feature(args.feature, root)
-        nodes, _ = sdlc_check.load(root)
-        print("\n".join(tree_status_lines(
-            feature, tree_feature_tasks(feature, nodes), tree_task_index(nodes))))
-        return
-    feature = GH.feature_graph(repo, resolve_number(repo, args.feature))
-    tasks = sub_tasks(repo, feature)
-    print("\n".join(status_lines(feature, tasks)))
-
-
-UNFINISHED_FEATURE_STATUSES = ("proposed", "active", "review")
+    root = state_root(getattr(args, "root", None))
+    feature = resolve_feature(args.feature, root)
+    nodes, _ = sdlc_check.load(root)
+    tasks_by_id = task_index(nodes)
+    tasks = feature_tasks(feature, nodes)
+    approval = approval_state(feature)
+    statuses = [(task, task_status(task_record(task), tasks_by_id)) for task in tasks]
+    open_count = sum(1 for _, status in statuses if status not in TERMINAL_TASK_STATUSES)
+    ready = sum(1 for _, status in statuses if status == "todo")
+    blocked = sum(1 for _, status in statuses if status == "blocked")
+    print("%s %s" % (feature.id, one_line(feature.data.get("title") or "")))
+    print("status=%s" % (feature.data.get("status") or "?"))
+    print("targets=%s" % (", ".join(targets(feature)) or "-"))
+    print("approval=%s" % approval.state)
+    print("approved_at=%s" % (approval_at(feature) or "-"))
+    print("approved_by=%s" % (approval.approver or "-"))
+    print("tasks: open=%d ready=%d blocked=%d" % (open_count, ready, blocked))
+    for task, status in statuses:
+        record = task_record(task)
+        print("  %s [%s] %s blocked_by=%s" % (
+            task.id, status, one_line(record["title"]),
+            ", ".join(record["blocked_by"]) or "-"))
 
 
 def _approval_time(record):
@@ -408,41 +381,158 @@ def _approval_time(record):
 
 
 def pick_next(nodes):
-    """The approved, unfinished feature to work on: priority desc, then approval.at asc.
-
-    Ordering is a property of the tree, not of the alphabet: an approved feature
-    with no priority outranks nothing, and among equals the older approval wins.
-    """
-    from sdlc_issues import tree_approval_at, tree_approval_state
-
+    """The approved, unfinished feature: priority desc, then approval.at asc."""
     chosen = []
     for node in nodes.values():
         if node.kind != "feature":
             continue
         if node.data.get("status") not in UNFINISHED_FEATURE_STATUSES:
             continue
-        if tree_approval_state(node).state != "approved":
+        if approval_state(node).state != "approved":
             continue
         priority = node.data.get("priority", 0)
         if isinstance(priority, bool) or not isinstance(priority, int):
             priority = 0
-        chosen.append((-priority, _approval_time(tree_approval_at(node)), node.id, node))
+        chosen.append((-priority, _approval_time(approval_at(node)), node.id, node))
     if not chosen:
         return None
     chosen.sort(key=lambda item: item[:3])
     return chosen[0][3]
 
 
+def cmd_next(args):
+    root = state_root(getattr(args, "root", None))
+    nodes, _ = sdlc_check.load(root)
+    if args.feature is not None:
+        feature = resolve_feature(args.feature, root)
+    else:
+        feature = pick_next(nodes)
+        if feature is None:
+            raise CliError("no approved, unfinished feature in the state tree at %s" % root)
+
+    if approval_state(feature).state != "approved":
+        raise CliError("%s is not approved; ask the human, then run 'sdlc approve %s'"
+                       % (feature.id, feature.id.split(":", 1)[1]))
+    mismatch = approval_mismatch(feature)
+    if mismatch is not None:
+        raise CliError(
+            "%s approval sha mismatch: approved %s, now %s; the prose moved after "
+            "approval: re-approve with 'sdlc approve %s'"
+            % (feature.id, mismatch[0], mismatch[1], feature.id.split(":", 1)[1]))
+    tasks_by_id = task_index(nodes)
+    tasks = feature_tasks(feature, nodes)
+    open_tasks = []
+    for task in tasks:
+        record = task_record(task)
+        status = task_status(record, tasks_by_id)
+        if status == "todo":
+            print("%s [todo] %s  (feature %s)" % (
+                task.id, one_line(record["title"]), feature.id))
+            return
+        if status not in TERMINAL_TASK_STATUSES:
+            open_tasks.append((task, record, status))
+    blocked = ["  %s is blocked by %s" % (task.id, ", ".join(record["blocked_by"]))
+               for task, record, status in open_tasks if status == "blocked"]
+    if blocked:
+        raise CliError("no ready tasks for %s\n%s" % (feature.id, "\n".join(blocked)))
+    if not open_tasks:
+        raise CliError("no ready tasks for %s: no open tasks" % feature.id)
+    raise CliError("no ready tasks for %s: no task is status:todo" % feature.id)
+
+
+def cmd_approve(args):
+    root = state_root(getattr(args, "root", None))
+    feature = resolve_feature(args.feature, root)
+    at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    try:
+        sha = sdlc_check.approval_sha(feature.path)
+    except OSError as exc:
+        raise CliError("cannot hash %s: %s" % (feature.path, exc))
+    write_state(feature.path, {"approval": {"at": at, "sha": sha}})
+    nodes, _ = sdlc_check.load(root)
+    released = 0
+    for task in feature_tasks(feature, nodes):
+        if task.data.get("status") != "proposed":
+            continue
+        write_state(task.path, {"status": "todo"})
+        released += 1
+    print("approved %s at %s sha256:%s" % (feature.id, at, sha))
+    print("released %d task(s)" % released)
+
+
+def _feature_transition(args, status):
+    root = state_root(getattr(args, "root", None))
+    feature = resolve_feature(args.feature, root)
+    if status == "done":
+        nodes, _ = sdlc_check.load(root)
+        tasks_by_id = task_index(nodes)
+        open_tasks = [task.id for task in feature_tasks(feature, nodes)
+                      if task_status(task_record(task), tasks_by_id)
+                      not in TERMINAL_TASK_STATUSES]
+        if open_tasks:
+            raise CliError("%s has open tasks: %s" % (feature.id, ", ".join(open_tasks)))
+    write_state(feature.path, {"status": status})
+    print("%s is %s" % (feature.id, status))
+
+
+def cmd_complete(args):
+    _feature_transition(args, "done")
+
+
+def cmd_cancel(args):
+    _feature_transition(args, "abandoned")
+
+
+def cmd_review(args):
+    root = state_root(getattr(args, "root", None))
+    feature = resolve_feature(args.feature, root)
+    slug = feature.id.split(":", 1)[1]
+    name = "%s.md" % slug
+    env = {key: value for key, value in os.environ.items() if key != "REVDIFF_OUTPUT"}
+    try:
+        proc = subprocess.run(
+            ["revdiff", "--stdin", "--stdin-name", name, "--no-tree", "--wrap"],
+            input=feature.body, stdout=subprocess.PIPE, text=True,
+            encoding="utf-8", env=env)
+    except FileNotFoundError:
+        raise CliError("revdiff not found on PATH")
+    if proc.returncode not in (0, 10):
+        raise CliError("revdiff exited %d" % proc.returncode)
+
+    notes = parse_revdiff_annotations(proc.stdout)
+    anchored = sorted({note.file for note in notes if note.file != name})
+    if anchored:
+        raise CliError("revdiff anchored to %s, not %s: the body parsed as a diff"
+                       % (", ".join(anchored), name))
+    notes = [note for note in notes if note.text]
+    if not notes:
+        print("no review notes (annotate in revdiff, then quit with q)")
+        return
+
+    rendered = render_review(feature.data.get("title") or "", feature.body, notes, feature.id)
+    if args.dry_run:
+        print(rendered, end="")
+        return
+
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+    git_commit(root, "rev-parse", "--git-dir")
+    directory = os.path.join(os.path.dirname(feature.path), "reviews")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "%s.md" % timestamp)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(rendered)
+    git_commit(root, "add", path)
+    git_commit(root, "commit", "-m", "docs(reviews): %s %s" % (slug, timestamp))
+    print("wrote %s" % path)
+    print("committed %s" % git_commit(root, "rev-parse", "HEAD"))
+
+
 def _principle_slug(path):
-    """`principles/<slug>/principle.md` -> `<slug>`."""
     return os.path.basename(os.path.dirname(os.path.abspath(path)))
 
 
 def cmd_promote(args):
-    """Move a proposal into principles/ and re-address every pin of it."""
-    from sdlc_issues import tree_root_arg
-
-    root = tree_root_arg(getattr(args, "root", None))
+    root = state_root(getattr(args, "root", None))
     proposed = os.path.join(root, "principles", "proposed")
     key = args.principle.split(":", 1)[-1]
     source = next((path for path in (
@@ -502,232 +592,82 @@ def _repin(root, target, replaced):
     return 0
 
 
-def cmd_next(args):
-    from sdlc_issues import (
-        GH, TUI_STATE_TERMINAL, acceptance_problems, approval_state,
-        feature_issues, next_number, one_line, open_blockers, resolve_number,
-        resolve_tree_feature, selected_repo, sub_tasks, task_state,
-        tree_acceptance_errors, tree_approval_mismatch, tree_approval_state,
-        tree_feature_tasks, tree_root, tree_root_arg, tree_task_index,
-        tree_task_record, tui_state_task_status,
-    )
-
-    repo = selected_repo(args)
-    if repo is None:
-        root = tree_root_arg(getattr(args, "root", None))
-        nodes, _ = sdlc_check.load(root)
-        if args.feature is not None:
-            _, feature = resolve_tree_feature(args.feature, root)
-        else:
-            feature = pick_next(nodes)
-            if feature is None:
-                raise CliError("no approved, unfinished feature in the state tree at %s"
-                               % root)
-        approval = tree_approval_state(feature)
-        if approval.state != "approved":
-            raise CliError(
-                "%s is not approved; ask the human, then run 'sdlc approve %s'"
-                % (feature.id, feature.id.split(":", 1)[1])
-            )
-        mismatch = tree_approval_mismatch(feature)
-        if mismatch is not None:
-            approved, current = mismatch
-            raise CliError(
-                "%s approval sha mismatch: approved %s, now %s; the prose moved "
-                "after approval: re-approve with 'sdlc approve %s'"
-                % (feature.id, approved, current, feature.id.split(":", 1)[1])
-            )
-        problems = tree_acceptance_errors(feature)
-        if problems:
-            lines = ["%s has invalid acceptance criteria; refusing to start work" % feature.id]
-            lines.extend(
-                "  %s %s %s: %s" % (problem.level, problem.code, feature.id, problem.detail)
-                for problem in problems
-            )
-            raise CliError("\n".join(lines))
-        tasks_by_id = tree_task_index(nodes)
-        tasks = tree_feature_tasks(feature, nodes)
-        for task in tasks:
-            record = tree_task_record(task)
-            if tui_state_task_status(record, tasks_by_id) == "todo":
-                print("%s [todo] %s  (feature %s)" % (
-                    task.id, one_line(record["title"]), feature.id))
-                return
-        open_tasks = []
-        for task in tasks:
-            record = tree_task_record(task)
-            status = tui_state_task_status(record, tasks_by_id)
-            if status not in TUI_STATE_TERMINAL:
-                open_tasks.append((task, record, status))
-        blocked = [
-            "  %s is blocked by %s" % (task.id, ", ".join(record["blocked_by"]))
-            for task, record, status in open_tasks if status == "blocked"
-        ]
-        if blocked:
-            raise CliError("no ready tasks for %s\n%s" % (feature.id, "\n".join(blocked)))
-        if not open_tasks:
-            raise CliError("no ready tasks for %s: no open tasks" % feature.id)
-        raise CliError("no ready tasks for %s: no task is status:todo" % feature.id)
-    if args.feature is not None:
-        number = resolve_number(repo, args.feature)
-    else:
-        features = feature_issues(repo, all_states=False)
-        if not features:
-            raise CliError("no active features in %s" % repo)
-        number = next_number(repo, features)
-    feature = GH.feature_graph(repo, number)
-    approval = approval_state(feature)
-    if approval.state == "stale":
-        raise CliError(
-            "#%d approval is stale (now design sha256:%s, approved %s; %s); "
-            "re-approval required: sdlc approve %d"
-            % (
-                feature["number"],
-                (approval.design or "-")[:12],
-                (approval.approved or "missing")[:12],
-                approval.reason,
-                feature["number"],
-            )
-        )
-    if approval.state not in ("approved", "unsealed"):
-        raise CliError(
-            "#%d is not approved (%s); ask the human, then run "
-            "'sdlc approve %d'" % (feature["number"], approval.reason, feature["number"])
-        )
-    problems = [
-        problem for problem in acceptance_problems(feature.get("body"))
-        if problem.level == "error"
-    ]
-    if problems:
-        lines = ["#%d has invalid acceptance criteria; refusing to start work" % feature["number"]]
-        lines.extend(
-            "  %s %s #%d: %s"
-            % (problem.level, problem.code, feature["number"], problem.detail)
-            for problem in problems
-        )
-        raise CliError("\n".join(lines))
-    tasks = sub_tasks(repo, feature)
-    ready = [task for task in tasks if task_state(task) == "ready"]
-    if ready:
-        task = ready[0]
-        print("#%d %s  (feature #%d)" % (task["number"], one_line(task.get("title") or ""), feature["number"]))
-        return
-    open_tasks = [task for task in tasks if task.get("state") != "CLOSED"]
-    blocked = [
-        "  #%d is blocked by %s"
-        % (task["number"], ", ".join("#%d" % node["number"] for node in open_blockers(task)))
-        for task in open_tasks
-        if open_blockers(task)
-    ]
-    if blocked:
-        raise CliError("no ready tasks for #%d\n%s" % (feature["number"], "\n".join(blocked)))
-    if not open_tasks:
-        raise CliError("no ready tasks for #%d: no open tasks" % feature["number"])
-    raise CliError("no ready tasks for #%d: no task is status:todo" % feature["number"])
+# --- parser ------------------------------------------------------------------
 
 
-def feature_arg(parser, required=True, help_text="issue number or title substring"):
-    parser.add_argument("feature", nargs=None if required else "?", help=help_text)
+def feature_arg(parser, required=True):
+    parser.add_argument("feature", nargs=None if required else "?",
+                        help="feature:<slug> or a bare slug")
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="sdlc",
-        description="SDLC control plane over the state tree and GitHub Issues.",
-    )
-    parser.add_argument("--root", default=".")
+        prog="sdlc", description="SDLC control plane over the state tree.")
+    parser.add_argument("--root", default=None,
+                        help="state tree (default: $AI_SDLC_STATE, else the cwd)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("check", help="report findings in the state tree")
-    p.add_argument("--root", default=argparse.SUPPRESS)
-    p.add_argument("--features", action="store_true",
-                   help="check open GitHub features for acceptance criteria instead")
-    p.add_argument("--repo", help="registry repo for --features (default $SDLC_REPO)")
-    p.set_defaults(fn=cmd_check)
+    def command(name, help_text):
+        sub_parser = sub.add_parser(name, help=help_text)
+        sub_parser.add_argument("--root", default=argparse.SUPPRESS)
+        return sub_parser
 
-    p = sub.add_parser("verify", help="run claims against the world")
-    p.add_argument("--root", default=argparse.SUPPRESS)
+    p = command("check", "report findings in the state tree")
+    p.set_defaults(fn=cmd_check)
+    p = command("verify", "run claims against the world")
     p.add_argument("--stamp", action="store_true")
     p.set_defaults(fn=cmd_verify)
-
-    p = sub.add_parser("dream", help="reconcile the projection with the world")
-    p.add_argument("--root", default=argparse.SUPPRESS)
+    p = command("dream", "reconcile the projection with the world")
     p.add_argument("--message", action="store_true",
                    help="print the one-line commit subject that records this pass")
     p.set_defaults(fn=cmd_dream)
 
-    p = sub.add_parser("promote", help="move a proposed principle into principles/")
-    p.add_argument("principle", help="proposal slug or principle:<slug>")
-    p.add_argument("--root", default=argparse.SUPPRESS,
-                   help="state tree (default: the cwd)")
-    p.set_defaults(fn=cmd_promote)
-
-    p = sub.add_parser("status", help="approval and task state of a feature")
-    feature_arg(p)
-    p.add_argument("--repo", help="registry repo; forces the GitHub path")
-    p.set_defaults(fn=cmd_status)
-
-    p = sub.add_parser("list", help="list features")
-    p.add_argument("--all", action="store_true", help="include closed, done, and canceled")
-    p.add_argument("--repo", help="registry repo (default $SDLC_REPO)")
-    p.add_argument(
-        "--format",
-        choices=("human", "path", "json"),
-        default="human",
-        help="output format; path is tab-separated id, title, status, location "
-             "(repo on GitHub, file path in the tree)",
-    )
+    p = command("list", "list features")
+    p.add_argument("--all", action="store_true", help="include abandoned features")
+    p.add_argument("--format", choices=("human", "path", "json"), default="human")
     p.set_defaults(fn=cmd_list)
 
-    p = sub.add_parser("show", help="print a feature body, reviews, and tasks")
+    p = command("show", "print a feature body, reviews, and tasks")
     feature_arg(p)
-    p.add_argument("--root", default=None,
-                   help="state tree (default: $AI_SDLC_STATE, else the cwd)")
-    p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.add_argument("--reviews", action="store_true",
                    help="print the full review notes, not just their paths")
     p.set_defaults(fn=cmd_show)
 
-    p = sub.add_parser("next", help="print the next ready task (state tree: first feature by id)")
+    p = command("status", "approval and task state of a feature")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_status)
+
+    p = command("next", "print the next ready task")
     feature_arg(p, required=False)
-    p.add_argument("--root", default=None,
-                   help="state tree (default: $AI_SDLC_STATE, else the cwd)")
-    p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_next)
 
-    p = sub.add_parser(
-        "review",
-        help="annotate a feature in revdiff and commit the notes under "
-             "features/<slug>/reviews/",
-    )
+    p = command("approve", "record human approval over the prose and tasks")
     feature_arg(p)
-    p.add_argument("--root", default=None,
-                   help="state tree (default: $AI_SDLC_STATE, else the cwd)")
+    p.set_defaults(fn=cmd_approve)
+
+    p = command("complete", "mark a feature done when no task is open")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_complete)
+
+    p = command("cancel", "abandon a feature")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_cancel)
+
+    p = command("review", "annotate a feature in revdiff and commit the notes "
+                          "under features/<slug>/reviews/")
+    feature_arg(p)
     p.add_argument("--dry-run", action="store_true",
                    help="print the notes file instead of writing and committing it")
     p.set_defaults(fn=cmd_review)
 
-    for name, help_text in (
-        ("new", "create a feature issue"),
-        ("task", "manage task sub-issues"),
-        ("approve", "record human approval of the design"),
-        ("complete", "close a feature as done"),
-        ("cancel", "close a feature as canceled"),
-        ("tui", "open the persistent fzf dashboard"),
-    ):
-        sub.add_parser(name, help=help_text)
-
+    p = command("promote", "move a proposed principle into principles/")
+    p.add_argument("principle", help="proposal slug or principle:<slug>")
+    p.set_defaults(fn=cmd_promote)
     return parser
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] == ["_tui"] or (argv and argv[0] in DELEGATED):
-        import sdlc_issues
-        return sdlc_issues.main(argv)
-    if argv and argv[0] == "check" and ("--features" in argv or "--repo" in argv):
-        import sdlc_issues
-        return sdlc_issues.main(argv)
     args = build_parser().parse_args(argv or ["--help"])
     try:
         return args.fn(args) or 0

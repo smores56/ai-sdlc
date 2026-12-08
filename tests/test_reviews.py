@@ -7,9 +7,27 @@ import tempfile
 import unittest
 
 import support
-from test_sdlc_issues import FAKE_REVDIFF
 
 COMMANDS = os.path.join(support.MODULE_DIR, "sdlc_commands.py")
+
+FAKE_REVDIFF = '''#!{python}
+import json, os, sys
+
+state = os.environ["FAKE_GH_STATE"]
+args = sys.argv[1:]
+with open(os.path.join(state, "revdiff.jsonl"), "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+source = sys.stdin.read()
+with open(os.path.join(state, "reviewed-body.md"), "w") as fh:
+    fh.write(source)
+with open(os.path.join(state, "revdiff-env.json"), "w") as fh:
+    json.dump({"REVDIFF_OUTPUT": os.environ.get("REVDIFF_OUTPUT")}, fh)
+path = os.path.join(state, "revdiff-export.md")
+if os.path.exists(path):
+    with open(path) as fh:
+        sys.stdout.write(fh.read())
+'''
+
 
 BODY = "## Intent\n\nDo the thing.\n\n## Delta\n\nMore."
 EXPORT = "## state-hooks.md:3 ( )\nTighten this.\n"

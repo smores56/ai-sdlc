@@ -14,4 +14,4 @@ dependencies = []
 sdlc = "sdlc_commands:main"
 
 [tool.setuptools]
-py-modules = ["sdlc_check", "sdlc_commands", "sdlc_issues"]
+py-modules = ["sdlc_check", "sdlc_commands"]

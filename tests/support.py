@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 MODULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-CLI = os.path.join(MODULE_DIR, "sdlc_issues.py")
+CLI = os.path.join(MODULE_DIR, "sdlc_commands.py")
 sys.path.insert(0, MODULE_DIR)
 
 DESIGN = (
