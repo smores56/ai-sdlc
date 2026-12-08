@@ -9,7 +9,7 @@ import unittest
 MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, MODULE_DIR)
 
-import flow  # noqa: E402
+import sdlc_check as flow  # noqa: E402
 
 PRINCIPLE = '+++\nid = "principle:p"\ntitle = "P"\n+++\n\nBody.\n'
 
@@ -44,13 +44,13 @@ class HookTest(unittest.TestCase):
         pin = flow.blob(os.path.join(self.state, "principles", "p.md"))
         head = git(MODULE_DIR, "rev-parse", "--short", "HEAD").stdout.strip()
         lines = ["+++", 'id = "design:d"', 'title = "D"', 'state = "current"',
-                 'scope = ["tool:flow.py"]']
+                 'scope = ["tool:sdlc_check.py"]']
         if verified:
             lines.append('verified = { at = "2026-12-06", commits = { tool = "%s" } }'
                          % head)
         lines += ['principles = { "principle:p" = "%s" }' % pin,
                   "", "[[claims]]", 'id = "C1"', 'text = "one parser"',
-                  'check = { kind = "grep", pattern = "def load\\\\(", path = "tool:flow.py" }',
+                  'check = { kind = "grep", pattern = "def load\\\\(", path = "tool:sdlc_check.py" }',
                   "+++", "", "Body.", ""]
         return "\n".join(lines)
 

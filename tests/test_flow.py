@@ -12,7 +12,7 @@ from unittest import mock
 MODULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, MODULE_DIR)
 
-import flow  # noqa: E402
+import sdlc_check as flow  # noqa: E402
 
 PRINCIPLE = """+++
 id = "principle:files"
@@ -309,7 +309,7 @@ check = { kind = "file", path = "" }
 
     def test_an_untouched_idea_goes_stale(self):
         self.f.write_state("ideas/drill/idea.md", IDEA % {"status": "open", "extra": ""})
-        with mock.patch("flow.design_age_hours", return_value=24 * 20000):
+        with mock.patch("sdlc_check.design_age_hours", return_value=24 * 20000):
             self.assertIn("idea-stale", self.f.codes())
 
     def test_broken_regex_is_a_finding_not_a_crash(self):

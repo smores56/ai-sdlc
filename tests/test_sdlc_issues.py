@@ -15,7 +15,7 @@ from support import COMMENT_AT, CRITERIA, DESIGN, DESIGN_SHA, MODULE_DIR, run_cl
 
 import sdlc_issues
 
-import flow
+import sdlc_check as flow
 
 FAKE_GH = '''#!{python}
 import json, os, sys
@@ -1674,7 +1674,7 @@ class UsageTest(GhTest):
     def test_bare_sdlc_prints_usage(self):
         out = self.run_cli()
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("usage: ai-sdlc", out.stdout)
+        self.assertIn("usage: sdlc", out.stdout)
 class CommentCliTest(GhTest):
     def setUp(self):
         super().setUp()
@@ -1712,7 +1712,7 @@ class EntryPointTest(unittest.TestCase):
     def test_the_console_script_target_is_an_importable_callable(self):
         with open(os.path.join(MODULE_DIR, "pyproject.toml"), "rb") as fh:
             scripts = tomllib.load(fh)["project"]["scripts"]
-        module_name, _, attr = scripts["ai-sdlc"].partition(":")
+        module_name, _, attr = scripts["sdlc"].partition(":")
         entry = getattr(importlib.import_module(module_name), attr)
         self.assertTrue(callable(entry))
 

@@ -16,12 +16,12 @@ case $tool in
     /*) ;;
     *) tool="$common_root/$tool" ;;
 esac
-if [ ! -f "$tool/flow.py" ]; then
-    echo "pre-commit: no flow.py at $tool" >&2
+if [ ! -f "$tool/sdlc_check.py" ]; then
+    echo "pre-commit: no sdlc_check.py at $tool" >&2
     exit 1
 fi
 
-flow() { python3 "$tool/flow.py" --root "$root" "$@"; }
+flow() { python3 "$tool/sdlc_check.py" --root "$root" "$@"; }
 
 # A principle is a throughline: an agent may only commit a proposal. Promotion
 # into principles/ is the human's move, and it re-addresses every pin.
