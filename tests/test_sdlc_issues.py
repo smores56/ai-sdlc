@@ -1973,6 +1973,13 @@ class TreeReadTest(GhTest):
                     found[path] = fh.read()
         return found
 
+    def test_an_exported_sdlc_repo_does_not_force_the_github_ledger(self):
+        # The shell exports SDLC_REPO for unrelated scripts; the decision makes
+        # a resolving tree the source, so only --repo may force GitHub.
+        out = self.run_cli("list", extra_env={"AI_SDLC_STATE": self.tree})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("feature:alpha", out.stdout)
+
     def test_list_human_names_the_tree_id_and_approval(self):
         out = self.tree_cli("list")
         self.assertEqual(out.returncode, 0, out.stderr)

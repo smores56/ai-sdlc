@@ -571,8 +571,12 @@ def tree_acceptance_errors(feature):
 
 
 def selected_repo(args):
-    """The GitHub registry repo, or None when the state tree is the source."""
-    return args.repo or os.environ.get("SDLC_REPO") or None
+    """The GitHub registry repo, or None when the state tree is the source.
+
+    ``SDLC_REPO`` deliberately does not count: shells export it for unrelated
+    scripts, and a resolving tree is the ledger. Only ``--repo`` asks for GitHub.
+    """
+    return args.repo or None
 
 
 def acceptance_items(body):
