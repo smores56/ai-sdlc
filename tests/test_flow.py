@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,11 @@ class Fixture:
             handle.write(text)
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", message)
+
+    def commit_state(self, message="state"):
+        """Record the tree as git sees it: prune only deletes committed work."""
+        git(self.state, "add", "-A")
+        git(self.state, "commit", "-qm", message)
 
     @property
     def cfg(self):
@@ -444,6 +450,133 @@ check = { kind = "file", path = "code:fast.py" }
         self.assertIn("feature-done-unlanded", codes)
         self.assertIn("claim-false", codes)
         self.assertNotIn("feature-prunable", codes)
+
+    def test_prune_deletes_exactly_a_landed_done_feature(self):
+        self.f.extra = C2
+        self.f.write_design()
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        self.f.write_state("features/keep/feature.md",
+                           '+++\ntitle = "Keep"\ntargets = ["design:svc"]\n+++\n\nKeep.\n')
+        self.f.write_state("features/keep/state.json", '{"status": "active"}')
+        self.f.commit_state()
+        directory = os.path.join(self.f.state, "features", "fast")
+        self.assertIn("feature-prunable", self.f.codes())
+        self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 0)
+        self.assertFalse(os.path.exists(directory))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.f.state, "features", "keep", "feature.md")))
+        self.assertEqual(flow.main(["--root", self.f.state, "check"]), 0)
+
+    def test_prune_deletes_a_committed_abandoned_feature(self):
+        self.f.write_feature("abandoned")
+        self.f.commit_state()
+        self.assertIn("feature-prunable", self.f.codes())
+        self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.f.state, "features", "fast")))
+        self.assertEqual(flow.main(["--root", self.f.state, "check"]), 0)
+
+    def test_prune_refuses_a_feature_that_is_not_done(self):
+        directory = os.path.join(self.f.state, "features", "fast")
+        self.f.write_feature("active")
+        self.assertEqual(flow.main(["--root", self.f.state, "prune", "feature:fast"]), 1)
+        self.assertTrue(os.path.exists(directory))
+
+    def test_prune_refuses_a_done_feature_that_is_not_landed(self):
+        directory = os.path.join(self.f.state, "features", "fast")
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        self.f.commit_state()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 1)
+        self.assertIn("is not prunable", stderr.getvalue())
+        self.assertTrue(os.path.exists(directory))
+
+    def test_prune_refuses_an_unknown_feature(self):
+        self.assertEqual(flow.main(["--root", self.f.state, "prune", "nope"]), 1)
+
+    def test_prune_refuses_a_dirty_feature_directory(self):
+        self.f.extra = C2
+        self.f.write_design()
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        directory = os.path.join(self.f.state, "features", "fast")
+        note = os.path.join(directory, "notes.md")
+        with open(note, "w") as handle:
+            handle.write("unsaved\n")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 1)
+        self.assertIn("notes.md", stderr.getvalue())
+        self.assertTrue(os.path.exists(note))
+
+    def test_prune_refuses_a_tree_that_is_not_a_git_checkout(self):
+        directory = os.path.join(self.f.state, "features", "fast")
+        self.f.write_feature("abandoned")
+        shutil.rmtree(os.path.join(self.f.state, ".git"))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 1)
+        self.assertIn("not a git checkout", stderr.getvalue())
+        self.assertTrue(os.path.exists(directory))
+
+    def test_prune_refuses_a_directory_outside_features(self):
+        stray = os.path.join(self.f.base, "stray")
+        os.makedirs(stray)
+        node = flow.Node("feature:stray", "feature", os.path.join(stray, "feature.md"),
+                         {"status": "abandoned"}, "", False)
+        with self.assertRaises(flow.CheckError) as caught:
+            flow.prune(self.f.state, self.f.cfg, self.f.nodes(), node)
+        self.assertIn("features/stray", str(caught.exception))
+        self.assertTrue(os.path.exists(stray))
+
+    def test_prune_refuses_a_directory_named_other_than_the_slug(self):
+        self.f.write_state("features/keep/feature.md",
+                           '+++\ntitle = "Keep"\ntargets = ["design:svc"]\n+++\n\nKeep.\n')
+        node = flow.Node("feature:other", "feature",
+                         os.path.join(self.f.state, "features", "keep", "feature.md"),
+                         {"status": "abandoned"}, "", False)
+        with self.assertRaises(flow.CheckError) as caught:
+            flow.prune(self.f.state, self.f.cfg, self.f.nodes(), node)
+        self.assertIn("features/other", str(caught.exception))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.f.state, "features", "keep", "feature.md")))
+
+    def test_prune_refuses_a_feature_directory_that_is_a_symlink(self):
+        self.f.write_state("features/keep/feature.md",
+                           '+++\ntitle = "Keep"\ntargets = ["design:svc"]\n+++\n\nKeep.\n')
+        self.f.write_state("features/keep/state.json", '{"status": "abandoned"}')
+        fast = os.path.join(self.f.state, "features", "fast")
+        shutil.rmtree(fast)
+        os.symlink(os.path.join(self.f.state, "features", "keep"), fast)
+        self.f.commit_state()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 1)
+        self.assertIn("symlink", stderr.getvalue())
+        self.assertTrue(os.path.exists(
+            os.path.join(self.f.state, "features", "keep", "feature.md")))
+
+    def test_prune_refuses_an_inbound_reference_that_would_dangle(self):
+        self.f.extra = C2
+        self.f.write_design()
+        self.f.write_feature("done", 'lands = { claims = ["design:svc#C2"] }')
+        self.f.write_state("ideas/drill/idea.md",
+                           IDEA % {"status": "open", "extra": 'becomes = ["feature:fast"]'})
+        self.f.commit_state()
+        self.assertNotIn("dangling-ref", self.f.codes())
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 1)
+        self.assertIn("dangling-ref", stderr.getvalue())
+        self.assertTrue(os.path.exists(os.path.join(self.f.state, "features", "fast")))
+
+    def test_prune_reports_a_vanished_directory_instead_of_raising(self):
+        self.f.write_feature("abandoned")
+        self.f.commit_state()
+        stderr = io.StringIO()
+        with mock.patch("shutil.rmtree", side_effect=OSError("gone")):
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(flow.main(["--root", self.f.state, "prune", "fast"]), 1)
+        self.assertIn("cannot prune", stderr.getvalue())
 
     def test_data_only_feature_lands_files(self):
         self.f.write_state("features/fast/feature.md", """+++

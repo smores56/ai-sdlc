@@ -292,6 +292,11 @@ def cmd_dream(args):
     return sdlc_check.main(argv)
 
 
+def cmd_prune(args):
+    argv = ["--root", state_root(args.root), "prune", args.feature]
+    return sdlc_check.main(argv)
+
+
 def cmd_list(args):
     root = state_root(getattr(args, "root", None))
     nodes, _ = sdlc_check.load(root)
@@ -621,6 +626,10 @@ def build_parser():
     p.add_argument("--message", action="store_true",
                    help="print the one-line commit subject that records this pass")
     p.set_defaults(fn=cmd_dream)
+
+    p = command("prune", "delete a committed done or abandoned feature")
+    feature_arg(p)
+    p.set_defaults(fn=cmd_prune)
 
     p = command("list", "list features")
     p.add_argument("--all", action="store_true", help="include abandoned features")

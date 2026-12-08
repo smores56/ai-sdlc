@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -996,6 +997,55 @@ def landed(root, cfg, nodes, feature, results):
     return True, ""
 
 
+def feature_node(nodes, key):
+    """A feature by `feature:<slug>` or a bare slug, or None."""
+    target = key if key.startswith("feature:") else "feature:" + key
+    node = nodes.get(target)
+    return node if node is not None and node.kind == "feature" else None
+
+
+def prune(root, cfg, nodes, feature):
+    """Delete exactly a committed done or abandoned feature's directory; return it."""
+    status = feature.data.get("status")
+    if status not in ("done", "abandoned"):
+        raise CheckError("%s is %s, not done or abandoned"
+                         % (feature.id, status or "unknown"))
+    path = os.path.dirname(feature.path)
+    directory = os.path.realpath(path)
+    base = os.path.realpath(os.path.join(root, "features"))
+    slug = feature.id.partition(":")[2]
+    if os.path.islink(path):
+        raise CheckError("refusing to prune %s: %s is a symlink"
+                         % (feature.id, rel(root, path)))
+    if os.path.dirname(directory) != base or os.path.basename(directory) != slug:
+        raise CheckError("refusing to prune %s: not the directory features/%s under %s"
+                         % (feature.id, slug, base))
+    if status == "done":
+        results = {(node.id, cid): ok for node, cid, ok, _ in verify(root, cfg, nodes)}
+        ok, reason = landed(root, cfg, nodes, feature, results)
+        if not ok:
+            raise CheckError("%s is not prunable: %s" % (feature.id, reason))
+    # Deleting the directory deletes whatever it held that git never recorded.
+    dirty = git(root, "status", "--porcelain", "--", os.path.relpath(path, root))
+    if dirty is None:
+        raise CheckError("refusing to prune %s: %s is not a git checkout"
+                         % (feature.id, root))
+    if dirty:
+        raise CheckError("refusing to prune %s: uncommitted changes: %s"
+                         % (feature.id, "; ".join(dirty.splitlines()[:5])))
+    remaining = {key: node for key, node in nodes.items()
+                 if not os.path.realpath(node.path).startswith(directory + os.sep)}
+    broken = [item for item in structural(root, cfg, remaining) if item.level == "error"]
+    if broken:
+        raise CheckError("refusing to prune %s: %s" % (feature.id, "; ".join(
+            "%s: %s" % (item.code, item.message) for item in broken[:3])))
+    try:
+        shutil.rmtree(directory)
+    except OSError as exc:
+        raise CheckError("cannot prune %s: %s" % (feature.id, exc))
+    return directory
+
+
 def dream(root, cfg, nodes):
     found = structural(root, cfg, nodes)
     claims = verify(root, cfg, nodes)
@@ -1046,7 +1096,7 @@ def dream(root, cfg, nodes):
     for feature in [n for n in nodes.values() if n.kind == "feature"]:
         if feature.data.get("status") == "abandoned":
             found.append(Finding("feature-prunable", "warn",
-                                 "abandoned: delete it, git keeps the record",
+                                 "abandoned: prune it, git keeps the record",
                                  feature.path, feature.id))
             continue
         if feature.data.get("status") != "done":
@@ -1058,7 +1108,7 @@ def dream(root, cfg, nodes):
                                  feature.path, feature.id))
         else:
             found.append(Finding("feature-prunable", "warn",
-                                 "done and landed: delete it, git keeps the record",
+                                 "done and landed: prune it, git keeps the record",
                                  feature.path, feature.id))
 
     stale_days = int((cfg.get("dream") or {}).get("stale_days", 30))
@@ -1237,6 +1287,9 @@ def main(argv=None):
     drm.add_argument("--root", default=argparse.SUPPRESS)
     drm.add_argument("--message", action="store_true",
                      help="print the one-line commit subject that records this pass")
+    prn = sub.add_parser("prune")
+    prn.add_argument("--root", default=argparse.SUPPRESS)
+    prn.add_argument("feature", help="feature:<slug> or a bare slug")
     sub.add_parser("status").add_argument("--root", default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     requested = os.path.abspath(args.root)
@@ -1296,6 +1349,19 @@ def main(argv=None):
                   % (len(found), counts(found).get("feature-prunable", 0), passed,
                      len(claims)))
         return 1 if any(f.level == "error" for f in found) else 0
+
+    if args.command == "prune":
+        feature = feature_node(nodes, args.feature)
+        if feature is None:
+            print("flow: no feature %r in %s" % (args.feature, root), file=sys.stderr)
+            return 1
+        try:
+            directory = prune(root, cfg, nodes, feature)
+        except CheckError as exc:
+            print("flow: %s" % exc, file=sys.stderr)
+            return 1
+        print("pruned %s at %s" % (feature.id, rel(root, directory)))
+        return 0
 
     if args.command == "status":
         for node in nodes.values():
