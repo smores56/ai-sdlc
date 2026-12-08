@@ -1,6 +1,7 @@
 """Tests for the pre-commit gate and its installer."""
 
 import os
+import json
 import subprocess
 import sys
 import tempfile
@@ -87,10 +88,10 @@ class HookTest(unittest.TestCase):
     def test_a_clean_commit_stamps_the_design(self):
         self.write("notes.md", "notes\n")
         self.assertEqual(self.commit("notes").returncode, 0)
-        shown = git(self.state, "show", "HEAD:designs/d.md").stdout
-        self.assertIn("verified = { at = ", shown)
-        self.assertIn("commits = {", shown)
-        self.assertNotIn("commits = { }", shown)
+        shown = git(self.state, "show", "HEAD:designs/d.json").stdout
+        state = json.loads(shown)
+        self.assertIn("at", state["verified"])
+        self.assertEqual(state["verified"]["commits"].keys(), {"tool"})
 
     def test_stamp_records_the_tool_commit_under_the_hooks_git_dir(self):
         self.write("designs/d.md", self.design(verified=False))
@@ -98,9 +99,9 @@ class HookTest(unittest.TestCase):
         state_head = git(self.state, "rev-parse", "--short", "HEAD").stdout.strip()
         result = self.commit("notes", git_dir=os.path.join(self.state, ".git"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        shown = git(self.state, "show", "HEAD:designs/d.md").stdout
-        self.assertIn('"tool" = "%s"' % tool_head, shown)
-        self.assertNotIn('"tool" = "%s"' % state_head, shown)
+        shown = json.loads(git(self.state, "show", "HEAD:designs/d.json").stdout)
+        self.assertEqual(shown["verified"]["commits"]["tool"], tool_head)
+        self.assertNotEqual(shown["verified"]["commits"]["tool"], state_head)
 
     def test_installer_refuses_a_non_state_directory(self):
         result = subprocess.run(["sh", os.path.join(MODULE_DIR, "hooks", "install.sh"),

@@ -14,6 +14,7 @@ import datetime
 import fnmatch
 import glob as globmod
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -34,6 +35,8 @@ DESIGN_STATES = ("draft", "current", "retired")
 IDEA_STATUSES = ("open", "spiking", "parked", "answered")
 IDEA_NEXT = ("research", "spike", "prototype", "design")
 STATE_DIRS = ("principles", "designs", "decisions", "features", "dreams")
+NODE_FILES = ("feature.md", "task.md", "design.md",
+              "principle.md", "decision.md", "idea.md")
 
 
 class FrontmatterError(Exception):
@@ -138,6 +141,9 @@ def load(root):
             findings.append(Finding("duplicate-id", "error", "%s is defined twice" % nid,
                                     rel(root, path)))
             continue
+        state_data, state_findings = read_state(path, root)
+        findings.extend(state_findings)
+        data.update(state_data)
         nodes[nid] = Node(nid, kind, path, data, body)
     return nodes, findings
 
@@ -387,18 +393,29 @@ def claim_list(node):
     return claims if isinstance(claims, list) else []
 
 
-def valid_approval(value):
-    """A stamp is exactly `{ at = <ISO-8601 timestamp> }`; anything else is no approval."""
-    if not isinstance(value, dict) or set(value) != {"at"}:
-        return False
-    at = value["at"]
-    if not isinstance(at, str) or "T" not in at:
+def _iso_timestamp(value):
+    if not isinstance(value, str) or "T" not in value:
         return False
     try:
-        datetime.datetime.fromisoformat(at)
-    except ValueError:
+        datetime.datetime.fromisoformat(value)
+    except (ValueError, TypeError):
         return False
     return True
+
+
+def valid_approval(value):
+    """A stamp is exactly `{ at = <ISO-8601 timestamp>, sha = <64 hex> }`."""
+    if not isinstance(value, dict) or set(value) != {"at", "sha"}:
+        return False
+    sha = value["sha"]
+    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+        return False
+    return _iso_timestamp(value["at"])
+
+
+def legacy_approval(value):
+    """The pre-lock `{ at }` stamp: readable, but it approves nothing."""
+    return isinstance(value, dict) and set(value) == {"at"} and _iso_timestamp(value["at"])
 
 
 def structural(root, cfg, nodes):
@@ -426,9 +443,14 @@ def structural(root, cfg, nodes):
                              "awaiting human promotion into principles/", where))
     for node in nodes.values():
         if "approval" in node.data and not valid_approval(node.data.get("approval")):
-            found.append(Finding("bad-frontmatter", "error",
-                                 "approval must be { at = <ISO-8601 timestamp> }",
-                                 node.path, node.id))
+            if legacy_approval(node.data.get("approval")):
+                found.append(Finding("approval-legacy", "warn",
+                                     "approval has no sha; re-approve to lock the prose",
+                                     node.path, node.id))
+            else:
+                found.append(Finding("bad-frontmatter", "error",
+                                     "approval must be { at = <ISO-8601 timestamp>, "
+                                     "sha = <64 hex> }", node.path, node.id))
         if node.kind == "design":
             state = node.data.get("state", "current")
             if state not in DESIGN_STATES:
@@ -863,79 +885,73 @@ def print_findings(found):
                                        item.node or item.path))
 
 
-def set_verified(path, at, commits):
-    """Rewrite only the top-level `verified` line, atomically, then re-check it."""
-    with open(path, encoding="utf-8") as handle:
-        lines = handle.read().splitlines()
-    end = fence_end(lines)
-    if end is None:
-        raise FrontmatterError("%s: no closing fence" % path)
-    table = "{ " + ", ".join('"%s" = "%s"' % (k, v) for k, v in sorted(commits.items())) + " }"
-    line = 'verified = { at = "%s", commits = %s }' % (at, table)
-    index = next((i for i in range(1, end) if lines[i].startswith("verified")), None)
-    if index is None:
-        index = next((i for i in range(1, end) if lines[i].lstrip().startswith("[")), end)
-        lines.insert(index, line)
-    else:
-        lines[index] = line
-    data, _ = parse_lines(lines)
-    if not isinstance(data.get("verified"), dict) or data["verified"].get("commits") != commits:
-        raise FrontmatterError("%s: verified did not land at the top level" % path)
+def state_file(path):
+    """The JSON file beside a node that holds only what the tools write."""
     directory = os.path.dirname(path)
+    name = os.path.basename(path)
+    if name in NODE_FILES:
+        return os.path.join(directory, "state.json")
+    return os.path.join(directory, os.path.splitext(name)[0] + ".json")
+
+
+def read_state(path, root=None):
+    """(state dict, findings) from the node's JSON file; missing means empty."""
+    target = state_file(path)
+    try:
+        with open(target, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}, []
+    except (OSError, ValueError) as exc:
+        where = rel(root, target) if root else target
+        return {}, [Finding("bad-state", "error", "%s: %s" % (target, exc), where)]
+    if not isinstance(data, dict):
+        where = rel(root, target) if root else target
+        return {}, [Finding("bad-state", "error",
+                            "%s: state must be a JSON object" % target, where)]
+    return data, []
+
+
+def approval_sha(feature_path):
+    """sha256 over `feature.md` and every `tasks/**/*.md`, path then bytes."""
+    directory = os.path.dirname(feature_path)
+    files = [os.path.join(directory, "feature.md")]
+    tasks = os.path.join(directory, "tasks")
+    for base, dirs, names in os.walk(tasks):
+        dirs.sort()
+        for name in sorted(names):
+            if name.endswith(".md") and not name.startswith("."):
+                files.append(os.path.join(base, name))
+    paths = sorted({os.path.relpath(path, directory).replace(os.sep, "/")
+                    for path in files if os.path.isfile(path)})
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.encode("utf-8") + b"\0")
+        with open(os.path.join(directory, path), "rb") as handle:
+            digest.update(handle.read())
+    return digest.hexdigest()
+
+
+def write_state(path, values):
+    """Load the whole JSON file, set keys, dump the whole file, atomic rename."""
+    target = state_file(path)
+    try:
+        with open(target, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise FrontmatterError("%s: %s" % (target, exc))
+    if not isinstance(data, dict):
+        raise FrontmatterError("%s: state must be a JSON object" % target)
+    data.update(values)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
     handle, temp = tempfile.mkstemp(dir=directory, prefix=".flow-")
     with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write("\n".join(lines) + "\n")
-    os.replace(temp, path)
-    return True
-
-
-def set_approval(path, at):
-    """Rewrite only the top-level `approval` line, atomically, then re-check it."""
-    with open(path, encoding="utf-8") as handle:
-        lines = handle.read().splitlines()
-    end = fence_end(lines)
-    if end is None:
-        raise FrontmatterError("%s: no closing fence" % path)
-    line = 'approval = { at = "%s" }' % at
-    index = next((i for i in range(1, end) if lines[i].startswith("approval")), None)
-    if index is None:
-        index = next((i for i in range(1, end) if lines[i].lstrip().startswith("[")), end)
-        lines.insert(index, line)
-    else:
-        lines[index] = line
-    data, _ = parse_lines(lines)
-    if not isinstance(data.get("approval"), dict) or data["approval"] != {"at": at}:
-        raise FrontmatterError("%s: approval did not land at the top level" % path)
-    directory = os.path.dirname(path)
-    handle, temp = tempfile.mkstemp(dir=directory, prefix=".flow-")
-    with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write("\n".join(lines) + "\n")
-    os.replace(temp, path)
-    return True
-
-
-def set_task_status(path, status):
-    """Rewrite only the top-level `status` line, atomically, then re-check it."""
-    with open(path, encoding="utf-8") as handle:
-        lines = handle.read().splitlines()
-    end = fence_end(lines)
-    if end is None:
-        raise FrontmatterError("%s: no closing fence" % path)
-    line = 'status = "%s"' % status
-    index = next((i for i in range(1, end) if lines[i].startswith("status")), None)
-    if index is None:
-        index = next((i for i in range(1, end) if lines[i].lstrip().startswith("[")), end)
-        lines.insert(index, line)
-    else:
-        lines[index] = line
-    data, _ = parse_lines(lines)
-    if data.get("status") != status:
-        raise FrontmatterError("%s: status did not land at the top level" % path)
-    directory = os.path.dirname(path)
-    handle, temp = tempfile.mkstemp(dir=directory, prefix=".flow-")
-    with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write("\n".join(lines) + "\n")
-    os.replace(temp, path)
+        json.dump(data, out, indent=2, sort_keys=True)
+        out.write("\n")
+    os.replace(temp, target)
     return True
 
 
@@ -981,7 +997,7 @@ def stamp(root, cfg, nodes, claims, found):
             why.append("%s: unresolved scope repo(s) %s" % (node.id, ", ".join(missing)))
             continue
         try:
-            set_verified(node.path, today, commits)
+            write_state(node.path, {"verified": {"at": today, "commits": commits}})
         except (FrontmatterError, OSError) as exc:
             why.append("%s: %s" % (node.id, exc))
             continue

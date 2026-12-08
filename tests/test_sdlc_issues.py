@@ -613,7 +613,7 @@ class ApproveTest(GhTest):
         self.serve_feature(self.feature)
 
     def test_requires_a_tty_without_yes(self):
-        out = self.run_cli("approve", "1")
+        out = self.run_cli("approve", "1", "--repo", "test/repo")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("TTY", out.stderr + out.stdout)
         self.assertEqual(self.calls(), [])
@@ -1652,10 +1652,14 @@ class TreeApprovalTest(GhTest):
         with open(path, "rb") as fh:
             return fh.read()
 
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
     def approve_cli(self, slug="fast", extra_env=None):
         env = {"AI_SDLC_STATE": self.tree}
         env.update(extra_env or {})
-        return self.run_cli("approve", slug, "--yes", extra_env=env)
+        return self.run_cli("approve", slug, extra_env=env)
 
     def read_approval(self, slug="fast"):
         _, feature = sdlc_issues.resolve_tree_feature(slug, self.tree)
@@ -1676,24 +1680,25 @@ class TreeApprovalTest(GhTest):
 
     def test_approve_writes_a_record_the_reader_calls_approved(self):
         path = self.write_feature()
+        before = self.read_bytes(path)
         out = self.approve_cli()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("feature:fast", out.stdout)
-        data, body = flow.parse(path)
-        self.assertIn("at", data["approval"])
-        self.assertEqual(body, "## Delta\n\nDo the thing.")
+        self.assertEqual(self.read_bytes(path), before)
+        state, findings = flow.read_state(path)
+        self.assertEqual(findings, [])
+        self.assertEqual(state["approval"]["sha"], flow.approval_sha(path))
+        self.assertIn("at", state["approval"])
         approval = self.read_approval()
         self.assertEqual(approval.state, "approved")
         self.assertIsNone(approval.approver)
 
-    def test_an_approval_table_is_a_cli_error_and_leaves_the_file_unchanged(self):
+    def test_an_invalid_node_is_refused_but_approval_is_json(self):
         path = self.write_feature(extra="[approval]\nvalue = 1\n")
-        before = self.read_bytes(path)
         out = self.approve_cli()
-        self.assertEqual(out.returncode, 1)
-        self.assertIn(path, out.stderr)
-        self.assertNotIn("Traceback", out.stderr)
-        self.assertEqual(self.read_bytes(path), before)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        state, _ = flow.read_state(path)
+        self.assertEqual(state["approval"]["sha"], flow.approval_sha(path))
 
     def test_approve_releases_proposed_tasks_and_leaves_a_done_task(self):
         self.write_feature()
@@ -1703,10 +1708,33 @@ class TreeApprovalTest(GhTest):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("released 2 task(s)", out.stdout)
         for path in proposed:
-            data, _ = flow.parse(path)
-            self.assertEqual(data["status"], "todo")
-        data, _ = flow.parse(done)
-        self.assertEqual(data["status"], "done")
+            self.assertIn('status = "proposed"', self.read(path))
+            state, _ = flow.read_state(path)
+            self.assertEqual(state["status"], "todo")
+        self.assertFalse(any(path.endswith(os.path.join("tasks", "c.json"))
+                             for path in self.tree_state_files()))
+        state, _ = flow.read_state(done)
+        self.assertEqual(state, {})
+        self.assertIn('status = "done"', self.read(done))
+
+    def tree_state_files(self):
+        return [os.path.relpath(os.path.join(base, name), self.tree)
+                for base, _, names in os.walk(self.tree) for name in names
+                if name.endswith(".json")]
+
+    def test_next_refuses_when_a_task_moved_after_approval(self):
+        self.write_feature()
+        task = self.write_task("a", "todo")
+        out = self.approve_cli()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(task, "a", encoding="utf-8") as fh:
+            fh.write("\nEdited after approval.\n")
+        out = self.run_cli("next", "fast", extra_env={"AI_SDLC_STATE": self.tree})
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("sha mismatch", out.stderr)
+        self.assertIn(flow.approval_sha(os.path.join(
+            self.tree, "features", "fast", "feature.md")), out.stderr)
+
 
     def test_approve_says_it_wrote_the_tree(self):
         self.write_feature()
@@ -1726,6 +1754,7 @@ class TreeApprovalTest(GhTest):
             "approval = { at = 7 }\n",
             'approval = "2026-12-07T12:00:00+00:00"\n',
             'approval = { at = "not a date" }\n',
+            'approval = { at = "2026-12-07T12:00:00+00:00" }\n',
         ):
             with self.subTest(extra=extra):
                 self.write_feature(extra=extra)
@@ -1799,6 +1828,8 @@ class TreeReadTest(GhTest):
         self.wire_path = self.write_task(
             "fast", "01-wire", "wire", "Wire it", "todo", blocked_by=("task:build",))
         self.build_path = self.write_task("fast", "02-build", "build", "Build it", "todo")
+        self.approve("alpha")
+        self.approve("fast")
 
     def write_tree(self, rel, text):
         path = os.path.join(self.tree, rel)
@@ -1808,20 +1839,25 @@ class TreeReadTest(GhTest):
         return path
 
     def write_feature(self, slug, title, approved=True, status="active"):
-        approval = 'approval = { at = "2026-12-06T10:00:00+00:00" }\n' if approved else ""
         text = (
             '+++\n'
             'id = "feature:%s"\n'
             'title = "%s"\n'
             'status = "%s"\n'
             'targets = ["design:state-system"]\n'
-            '%s'
             '+++\n\n'
             '## Delta\n\nDo the thing.\n\n'
             '## Acceptance criteria\n\n- [ ] `sdlc next` prints a task.\n'
-            % (slug, title, status, approval)
+            % (slug, title, status)
         )
         return self.write_tree("features/%s/feature.md" % slug, text)
+
+    def approve(self, slug):
+        path = os.path.join(self.tree, "features", slug, "feature.md")
+        flow.write_state(path, {"approval": {
+            "at": "2026-12-06T10:00:00+00:00",
+            "sha": flow.approval_sha(path),
+        }})
 
     def write_task(self, slug, name, task_id, title, status, blocked_by=()):
         blockers = "".join('blocked_by = ["%s"]\n' % ref for ref in blocked_by)

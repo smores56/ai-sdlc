@@ -402,13 +402,14 @@ def cmd_next(args):
         GH, TUI_STATE_TERMINAL, acceptance_problems, approval_state,
         feature_issues, next_number, one_line, open_blockers, resolve_number,
         resolve_tree_feature, selected_repo, sub_tasks, task_state,
-        tree_acceptance_errors, tree_approval_state, tree_feature_tasks,
-        tree_root, tree_task_index, tree_task_record, tui_state_task_status,
+        tree_acceptance_errors, tree_approval_mismatch, tree_approval_state,
+        tree_feature_tasks, tree_root, tree_root_arg, tree_task_index,
+        tree_task_record, tui_state_task_status,
     )
 
     repo = selected_repo(args)
     if repo is None:
-        root = tree_root()
+        root = tree_root_arg(getattr(args, "root", None))
         nodes, _ = sdlc_check.load(root)
         if args.feature is not None:
             _, feature = resolve_tree_feature(args.feature, root)
@@ -427,6 +428,14 @@ def cmd_next(args):
             raise CliError(
                 "%s is not approved; ask the human, then run 'sdlc approve %s'"
                 % (feature.id, feature.id.split(":", 1)[1])
+            )
+        mismatch = tree_approval_mismatch(feature)
+        if mismatch is not None:
+            approved, current = mismatch
+            raise CliError(
+                "%s approval sha mismatch: approved %s, now %s; the prose moved "
+                "after approval: re-approve with 'sdlc approve %s'"
+                % (feature.id, approved, current, feature.id.split(":", 1)[1])
             )
         problems = tree_acceptance_errors(feature)
         if problems:
@@ -575,6 +584,8 @@ def build_parser():
 
     p = sub.add_parser("next", help="print the next ready task (state tree: first feature by id)")
     feature_arg(p, required=False)
+    p.add_argument("--root", default=None,
+                   help="state tree (default: $AI_SDLC_STATE, else the cwd)")
     p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_next)
 

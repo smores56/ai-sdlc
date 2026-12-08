@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -583,8 +584,18 @@ Delta.
 
     def test_well_formed_approval_reports_nothing(self):
         self.f.write_feature("active",
-                             'approval = { at = "2026-12-07T12:00:00+00:00" }')
+                             'approval = { at = "2026-12-07T12:00:00+00:00", '
+                             'sha = "%s" }' % ("a" * 64))
         self.assertEqual(self.f.codes(), [])
+
+    def test_a_legacy_approval_only_warns_and_approves_nothing(self):
+        self.f.write_feature("active",
+                             'approval = { at = "2026-12-07T12:00:00+00:00" }')
+        found = self.f.dream()
+        self.assertEqual([item.code for item in found if item.code == "approval-legacy"],
+                         ["approval-legacy"])
+        self.assertFalse(flow.valid_approval(
+            {"at": "2026-12-07T12:00:00+00:00"}))
 
     # stamping
 
@@ -601,22 +612,25 @@ Delta.
         stamped, why = self.f.stamp()
         self.assertEqual((stamped, why), (["design:svc"], []))
         self.assertNotIn("scope-drift", self.f.codes())
-        with open(os.path.join(self.f.state, "designs", "svc.md")) as handle:
-            self.assertIn(head, handle.read())
+        state, findings = flow.read_state(os.path.join(self.f.state, "designs", "svc.md"))
+        self.assertEqual(findings, [])
+        self.assertEqual(state["verified"]["commits"]["code"], head)
 
-    def test_stamp_inserts_verified_and_leaves_the_body_alone(self):
+    def test_stamp_writes_verified_to_state_and_leaves_the_node_alone(self):
         path = os.path.join(self.f.state, "designs", "svc.md")
         with open(path) as handle:
             text = handle.read()
         text = text.replace('verified = { at = "2026-12-01", commits = %s }\n'
                             % ("{ " + '"code" = "%s" }' % self.f.commits["code"]), "")
         self.f.write_state("designs/svc.md", text)
+        before = text
         stamped, why = self.f.stamp()
         self.assertEqual(stamped, ["design:svc"], why)
         with open(path) as handle:
-            written = handle.read()
-        self.assertIn('verified = { at = "body" }', written)
-        self.assertEqual(written.count("verified = {"), 2)
+            self.assertEqual(handle.read(), before)
+        state, _ = flow.read_state(path)
+        self.assertIn("at", state["verified"])
+        self.assertEqual(state["verified"]["commits"], self.f.commits)
 
     def test_stamp_refuses_when_a_structural_error_exists(self):
         self.f.scope = '["cdoe:**"]'
@@ -729,88 +743,95 @@ Delta.
         self.assertEqual(flow.main(["--root", empty.name, "check"]), 3)
 
 
-class SetApprovalTest(unittest.TestCase):
+class StateFileTest(unittest.TestCase):
     AT = "2026-12-07T12:00:00+00:00"
-    LINE = 'approval = { at = "2026-12-07T12:00:00+00:00" }'
+    SHA = "a" * 64
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.path = os.path.join(self.tmp.name, "feature.md")
+        self.root = self.tmp.name
+        self.path = os.path.join(self.root, "features", "fast", "feature.md")
+        os.makedirs(os.path.dirname(self.path))
+        self.write(os.path.join(self.root, "flow.toml"), "[repos]\n")
+        self.write(self.path,
+                   '+++\n'
+                   'id = "feature:fast"\n'
+                   'title = "Fast path"\n'
+                   'status = "active"\n'
+                   'targets = ["design:svc"]\n'
+                   '+++\n\n'
+                   'Delta.\n')
 
-    def write(self, text):
-        with open(self.path, "w", encoding="utf-8") as handle:
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
             handle.write(text)
 
-    def read(self):
-        with open(self.path, encoding="utf-8") as handle:
+    def read(self, path):
+        with open(path, encoding="utf-8") as handle:
             return handle.read()
 
-    def test_inserts_before_the_first_table_header(self):
-        self.write(
-            '+++\n'
-            'id = "feature:fast"\n'
-            'title = "Fast path"\n'
-            'targets = ["design:svc"]\n'
-            '\n'
-            '[extra]\n'
-            'note = "keep"\n'
-            '+++\n'
-            '\n'
-            'Delta.\n'
-        )
-        flow.set_approval(self.path, self.AT)
-        text = self.read()
-        self.assertIn(self.LINE, text)
-        self.assertLess(text.index(self.LINE), text.index("[extra]"))
-        data, body = flow.parse(self.path)
-        self.assertEqual(data["approval"], {"at": self.AT})
-        self.assertEqual(data["title"], "Fast path")
-        self.assertEqual(data["targets"], ["design:svc"])
-        self.assertEqual(data["extra"], {"note": "keep"})
-        self.assertEqual(body, "Delta.")
+    def test_json_round_trip_preserves_every_key(self):
+        flow.write_state(self.path, {"status": "active"})
+        data, findings = flow.read_state(self.path)
+        self.assertEqual((data, findings), ({"status": "active"}, []))
+        flow.write_state(self.path, {"approval": {"at": self.AT, "sha": self.SHA}})
+        data, _ = flow.read_state(self.path)
+        self.assertEqual(data, {"status": "active",
+                                "approval": {"at": self.AT, "sha": self.SHA}})
+        with open(flow.state_file(self.path), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), data)
 
-    def test_replaces_the_existing_line_in_place(self):
-        old = 'approval = { at = "old" }'
-        self.write(
-            '+++\n'
-            'id = "feature:fast"\n'
-            'title = "Fast path"\n'
-            'targets = ["design:svc"]\n'
-            + old + "\n"
-            '+++\n'
-            '\n'
-            'Delta.\n'
-        )
-        flow.set_approval(self.path, self.AT)
-        text = self.read()
-        self.assertNotIn(old, text)
-        self.assertEqual(text.count(self.LINE), 1)
-        self.assertEqual(
-            text.splitlines().index(self.LINE),
-            text.splitlines().index('targets = ["design:svc"]') + 1,
-        )
-        data, body = flow.parse(self.path)
-        self.assertEqual(data["approval"], {"at": self.AT})
-        self.assertEqual(data["title"], "Fast path")
-        self.assertEqual(body, "Delta.")
+    def test_state_merges_over_frontmatter_without_touching_the_node(self):
+        before = self.read(self.path)
+        flow.write_state(self.path, {"status": "done", "priority": 2})
+        nodes, findings = flow.load(self.root)
+        self.assertEqual(findings, [])
+        self.assertEqual(nodes["feature:fast"].data["status"], "done")
+        self.assertEqual(nodes["feature:fast"].data["priority"], 2)
+        self.assertEqual(nodes["feature:fast"].data["title"], "Fast path")
+        self.assertEqual(self.read(self.path), before)
 
-    def test_refuses_when_the_record_would_not_land_at_the_top_level(self):
-        self.write(
-            '+++\n'
-            'id = "feature:fast"\n'
-            'title = "Fast path"\n'
-            '[approval]\n'
-            'value = 1\n'
-            'approval = { at = "old" }\n'
-            '+++\n'
-            '\n'
-            'Delta.\n'
-        )
-        before = self.read()
+    def test_invalid_state_json_is_a_finding_not_a_crash(self):
+        self.write(os.path.join(self.root, "features", "fast", "state.json"), "{not json")
+        nodes, findings = flow.load(self.root)
+        self.assertIn("feature:fast", nodes)
+        self.assertEqual([item.code for item in findings], ["bad-state"])
+        self.assertEqual(flow.main(["--root", self.root, "check"]), 1)
+
+    def test_write_refuses_to_clobber_invalid_state(self):
+        path = os.path.join(self.root, "features", "fast", "state.json")
+        self.write(path, "{not json")
         with self.assertRaises(flow.FrontmatterError):
-            flow.set_approval(self.path, self.AT)
-        self.assertEqual(self.read(), before)
+            flow.write_state(self.path, {"status": "done"})
+        self.assertEqual(self.read(path), "{not json")
+
+    def test_approval_sha_covers_feature_and_tasks(self):
+        task = os.path.join(self.root, "features", "fast", "tasks", "one.md")
+        self.write(task, '+++\nid = "task:one"\ntitle = "One"\n+++\n\nTask.\n')
+        first = flow.approval_sha(self.path)
+        self.assertEqual(flow.approval_sha(self.path), first)
+        self.write(task, '+++\nid = "task:one"\ntitle = "One"\n+++\n\nTask changed.\n')
+        self.assertNotEqual(flow.approval_sha(self.path), first)
+        self.write(task, '+++\nid = "task:one"\ntitle = "One"\n+++\n\nTask.\n')
+        flow.write_state(self.path, {"approval": {"at": self.AT, "sha": first}})
+        self.assertEqual(flow.approval_sha(self.path), first)
+
+    def test_valid_approval_requires_at_and_a_sha(self):
+        self.assertTrue(flow.valid_approval({"at": self.AT, "sha": self.SHA}))
+        self.assertFalse(flow.valid_approval({"at": self.AT}))
+        self.assertFalse(flow.valid_approval({"at": self.AT, "sha": "abc"}))
+        self.assertFalse(flow.valid_approval({"at": "not a date", "sha": self.SHA}))
+        self.assertFalse(flow.valid_approval(
+            {"at": self.AT, "sha": self.SHA, "extra": 1}))
+
+    def test_no_state_writer_uses_startswith(self):
+        source = self.read(os.path.join(MODULE_DIR, "sdlc_check.py"))
+        for name in ("set_verified", "set_approval", "set_task_status"):
+            self.assertNotIn(name, source)
+        writer = source[source.index("def write_state"):source.index("def parse_lines")]
+        self.assertNotIn("startswith", writer)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ fi
 # Stamping is a fact, not an approval. A failing claim is drift, reported by
 # `flow dream`, and must not block a commit that fixes something else.
 flow verify --stamp >/dev/null 2>&1 || true
-git add -u -- designs/ 2>/dev/null || true
+git add -- designs/ 2>/dev/null || true
 
 if ! flow check >/dev/null; then
     flow check || true

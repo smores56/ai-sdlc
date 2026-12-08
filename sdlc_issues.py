@@ -507,6 +507,16 @@ def resolve_tree_feature(key, root=None):
     return root, feature
 
 
+def tree_root_arg(value):
+    """The state tree named by `--root`, else the one the environment selects."""
+    if not value:
+        return tree_root()
+    root = sdlc_check.state_root(os.path.abspath(value))[0]
+    if root is None:
+        raise CliError("no state tree at %s" % value)
+    return root
+
+
 def tree_approver(path):
     """`<author> <date>` of the last commit touching the file, or None."""
     if not path:
@@ -529,6 +539,19 @@ def tree_approval_at(feature):
     if not sdlc_check.valid_approval(record):
         return None
     return record["at"]
+
+
+def tree_approval_mismatch(feature):
+    """(approved sha, current sha) when the prose moved after approval, else None."""
+    record = feature.data.get("approval")
+    if not sdlc_check.valid_approval(record):
+        return None
+    try:
+        current = sdlc_check.approval_sha(feature.path)
+    except OSError as exc:
+        raise CliError("cannot hash %s: %s" % (feature.path, exc))
+    approved = record["sha"]
+    return (approved, current) if current != approved else None
 
 
 def tree_targets(feature):
@@ -1469,38 +1492,37 @@ def cmd_next(args):
     return _command("cmd_next", args)
 
 
-def approve_tree(feature, yes, root=None):
-    prompt = "approve %s" % feature.id
-    if not yes and not confirm(prompt):
-        raise CliError("not approved")
+def approve_tree(feature, root=None):
+    root = tree_root() if root is None else root
     at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     try:
-        sdlc_check.set_approval(feature.path, at)
+        sha = sdlc_check.approval_sha(feature.path)
+        sdlc_check.write_state(feature.path, {"approval": {"at": at, "sha": sha}})
     except (sdlc_check.FrontmatterError, OSError) as exc:
         raise CliError("cannot approve %s: %s" % (feature.path, exc))
-    root = tree_root() if root is None else root
     released = 0
     for task in tree_feature_tasks(feature, sdlc_check.load(root)[0]):
         if task.data.get("status") != "proposed":
             continue
         try:
-            sdlc_check.set_task_status(task.path, "todo")
+            sdlc_check.write_state(task.path, {"status": "todo"})
         except (sdlc_check.FrontmatterError, OSError) as exc:
             raise CliError("cannot release %s: %s" % (task.path, exc))
         released += 1
-    print("approved %s at %s (tree; pass --repo for the GitHub issue)" % (feature.id, at))
+    print("approved %s at %s sha256:%s (tree; pass --repo for the GitHub issue)"
+          % (feature.id, at, sha))
     print("released %d task(s)" % released)
 
 
 def cmd_approve(args):
-    if not args.yes and not sys.stdin.isatty():
-        raise CliError("approve requires a TTY; pass --yes for a non-interactive approval")
     if not args.repo:
-        root = tree_root()
+        root = tree_root_arg(getattr(args, "root", None))
         if not args.feature:
             raise CliError("approve needs a feature; pass --repo for the GitHub path")
-        approve_tree(resolve_tree_feature(args.feature, root)[1], args.yes, root)
+        approve_tree(resolve_tree_feature(args.feature, root)[1], root)
         return
+    if not args.yes and not sys.stdin.isatty():
+        raise CliError("approve requires a TTY; pass --yes for a non-interactive approval")
     repo = args.repo
     feature = next_feature(repo, args.feature)
     if "type:feature" not in labels_of(feature):
@@ -2264,6 +2286,7 @@ def build_parser():
 
     p = sub.add_parser("next", help="print the next ready task (state tree: first feature by id)")
     feature_arg(p, required=False)
+    p.add_argument("--root", default=None, help="state tree (default: $AI_SDLC_STATE, else the cwd)")
     p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_next)
 
@@ -2275,6 +2298,7 @@ def build_parser():
     p = sub.add_parser("approve", help="record human approval of the design")
     feature_arg(p, required=False)
     p.add_argument("--yes", action="store_true", help="skip the TTY confirmation")
+    p.add_argument("--root", default=None, help="state tree (default: $AI_SDLC_STATE, else the cwd)")
     p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_approve)
 
