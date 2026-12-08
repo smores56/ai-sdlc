@@ -42,6 +42,169 @@ def cmd_dream(args):
     return sdlc_check.main(argv)
 
 
+def _relative(root, path):
+    return os.path.relpath(path, root)
+
+
+def _migrate_target(root, node, design_owner=None, feature_slug=None):
+    name = sdlc_check.slug(node.id)
+    if node.kind == "principle":
+        return os.path.join(root, "principles", name, "principle.md")
+    if node.kind == "design":
+        return os.path.join(root, "designs", name, "design.md")
+    if node.kind == "decision":
+        design = design_owner or sdlc_check.decision_design_id(node.path)
+        return os.path.join(root, "designs", sdlc_check.slug(design),
+                            "decisions", name, "decision.md")
+    if node.kind == "feature":
+        return os.path.join(root, "features", name, "feature.md")
+    if node.kind == "task":
+        owner = feature_slug or sdlc_check.slug(sdlc_check.task_feature_id(node.path))
+        return os.path.join(root, "features", owner,
+                            "tasks", name, "task.md")
+    if node.kind == "idea":
+        return os.path.join(root, "ideas", name, "idea.md")
+    raise CliError("cannot migrate unknown node kind %r" % node.kind)
+
+
+def _decision_owner(node):
+    """The one design a decision belongs to, named by its first ref."""
+    designs = []
+    for ref in sdlc_check.justified(node):
+        design_id = ref.partition("#")[0]
+        if design_id not in designs:
+            designs.append(design_id)
+    if not designs:
+        raise CliError("%s justifies no design" % node.id)
+    if len(designs) > 1:
+        raise CliError("%s justifies designs %s; a decision belongs to one"
+                       % (node.id, ", ".join(designs)))
+    return designs[0]
+
+
+def _decision_claims(node):
+    """`design:x#C1` becomes `C1`; a bare design ref carries no claim id."""
+    claims = []
+    for ref in sdlc_check.justified(node):
+        _, _, claim_id = ref.partition("#")
+        if claim_id:
+            claims.append(claim_id)
+    return claims
+
+
+def _migration_parts(node):
+    data, state = {}, {}
+    for key, value in node.data.items():
+        if key == "id":
+            continue
+        if key in sdlc_check.STATE_KEYS:
+            state[key] = value
+            continue
+        if node.kind == "task" and key == "feature":
+            continue
+        data[key] = value
+    body = node.body
+    if node.kind == "task":
+        verify, body = sdlc_check.split_verify(body)
+        if verify:
+            data["verify"] = verify
+    if node.kind == "decision":
+        data["justifies"] = _decision_claims(node)
+    return data, state, body
+
+
+def _write_node(path, data, body):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(sdlc_check.frontmatter_text(data, body))
+
+
+def _recompute_pins(plans):
+    """A pin freezes principle bytes; moving a principle rewrites every pin."""
+    blobs = {
+        plan["node"].id: sdlc_check.blob(plan["path"])
+        for plan in plans if plan["node"].kind == "principle"
+    }
+    for plan in plans:
+        pins = plan["data"].get("principles")
+        if not isinstance(pins, dict):
+            continue
+        changed = False
+        for ref, pin in list(pins.items()):
+            if ref in blobs and blobs[ref] != pin:
+                pins[ref] = blobs[ref]
+                changed = True
+        if changed:
+            _write_node(plan["path"], plan["data"], plan["body"])
+
+
+def _recompute_approvals(plans):
+    for plan in plans:
+        approval = plan["state"].get("approval")
+        if not isinstance(approval, dict) or "at" not in approval:
+            continue
+        plan["state"]["approval"] = {
+            "at": approval["at"],
+            "sha": sdlc_check.approval_sha(plan["path"]),
+        }
+
+
+def cmd_migrate(args):
+    root = sdlc_check.state_root(os.path.abspath(getattr(args, "root", None) or "."))[0]
+    if root is None:
+        raise CliError("no state tree at %s" % (getattr(args, "root", None) or "."))
+    nodes, findings = sdlc_check.load(root)
+    errors = sorted({item.code for item in findings if item.level == "error"})
+    if errors:
+        raise CliError("refusing to migrate: the tree does not parse (%s)"
+                       % ", ".join(errors))
+    if not any(isinstance(node.data.get("id"), str) for node in nodes.values()):
+        raise CliError("already migrated")
+    if git_commit(root, "status", "--porcelain"):
+        raise CliError("refusing to migrate a dirty tree")
+
+    plans = []
+    feature_slugs = {
+        node.id: sdlc_check.slug(node.id)
+        for node in nodes.values() if node.kind == "feature"
+    }
+    for node in nodes.values():
+        owner = _decision_owner(node) if node.kind == "decision" else None
+        feature_slug = None
+        if node.kind == "task":
+            feature_id = sdlc_check.task_feature_id(node.path)
+            feature_slug = feature_slugs.get(feature_id) or sdlc_check.slug(feature_id)
+        path = _migrate_target(root, node, owner, feature_slug)
+        data, state, body = _migration_parts(node)
+        plans.append({"node": node, "path": path, "data": data,
+                      "state": state, "body": body})
+
+    for plan in plans:
+        old, new = plan["node"].path, plan["path"]
+        os.makedirs(os.path.dirname(new), exist_ok=True)
+        if os.path.abspath(old) != os.path.abspath(new):
+            old_state = sdlc_check.state_file(old)
+            new_state = sdlc_check.state_file(new)
+            if os.path.isfile(old_state) and old_state != new_state:
+                os.makedirs(os.path.dirname(new_state), exist_ok=True)
+                git_commit(root, "mv", _relative(root, old_state),
+                           _relative(root, new_state))
+            git_commit(root, "mv", _relative(root, old), _relative(root, new))
+        _write_node(new, plan["data"], plan["body"])
+
+    _recompute_pins(plans)
+    _recompute_approvals(plans)
+    for plan in plans:
+        if plan["state"]:
+            sdlc_check.write_state(plan["path"], plan["state"])
+    try:
+        os.rmdir(os.path.join(root, "decisions"))
+    except OSError:
+        pass
+    git_commit(root, "add", "-A")
+    print("migrated %d nodes" % len(plans))
+    return 0
+
+
 def cmd_list(args):
     from sdlc_issues import (
         approval_state, clean, display_status, feature_issues, labels_of,
@@ -555,6 +718,11 @@ def build_parser():
     p.add_argument("--message", action="store_true",
                    help="print the one-line commit subject that records this pass")
     p.set_defaults(fn=cmd_dream)
+
+    p = sub.add_parser("migrate", help="convert the tree to the directory layout")
+    p.add_argument("--root", default=argparse.SUPPRESS,
+                   help="state tree (default: the cwd)")
+    p.set_defaults(fn=cmd_migrate)
 
     p = sub.add_parser("status", help="approval and task state of a feature")
     feature_arg(p)
