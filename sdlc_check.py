@@ -987,7 +987,11 @@ def landed(root, cfg, nodes, feature, results):
         node = nodes.get(decision_id)
         if node is None or node.kind != "decision":
             return False, "%s is not in the tree" % decision_id
-        if not any(ref.partition("#")[0] in targets for ref in justified(node)):
+        # A decision's owning design is its directory, not a `design:` prefix.
+        owner = decision_design_id(node.path)
+        if node.legacy:
+            owner = next((ref.partition("#")[0] for ref in justified(node)), None)
+        if not owner or owner not in targets:
             return False, "%s justifies no claim in a target design" % decision_id
     return True, ""
 
