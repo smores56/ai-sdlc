@@ -160,20 +160,6 @@ if os.path.exists(exit_path):
         sys.exit(int(fh.read().strip()))
 '''
 
-FAKE_FZF = '''#!{python}
-import json, os, sys
-
-state = os.environ["FAKE_GH_STATE"]
-args = sys.argv[1:]
-rows = sys.stdin.read().splitlines()
-sys.stderr.write("fzf draws its ui here\\n")
-with open(os.path.join(state, "fzf.jsonl"), "a") as fh:
-    fh.write(json.dumps(args) + "\\n")
-with open(os.path.join(state, "rows.txt"), "w") as fh:
-    fh.write("\\n".join(rows))
-sys.exit(0)
-'''
-
 EXPORT = (
     "## issue-1.md:7 ( )\n"
     "Make this a link.\n"
@@ -328,10 +314,6 @@ class GhTest(unittest.TestCase):
         self.serve_issue(issue(10, "T1: Build", labels=["status:todo"]))
         self.serve_issue(issue(11, "T2: Wire", labels=["status:todo"]))
 
-    def fakes(self):
-        self.script("revdiff", FAKE_REVDIFF)
-        self.script("fzf", FAKE_FZF)
-
     def reset_calls(self):
         path = os.path.join(self.state, "calls.jsonl")
         if os.path.exists(path):
@@ -349,9 +331,6 @@ class GhTest(unittest.TestCase):
 
     def calls_for(self, *prefix):
         return [call for call in self.calls() if call[: len(prefix)] == list(prefix)]
-
-    def fzf_calls(self):
-        return self.recorded("fzf.jsonl")
 
     def run_cli(self, *args, stdin=None, path=None, extra_env=None):
         env = dict(os.environ)
@@ -1587,112 +1566,11 @@ class ReviewRenderTest(unittest.TestCase):
         )
 
 
-class ReviewCliTest(GhTest):
-    def setUp(self):
-        super().setUp()
-        self.serve_issue(approved_feature())
-        self.fakes()
-
-    def export(self, text=EXPORT):
-        self.serve("revdiff-export.md", text)
-
-    def posted(self):
-        with open(os.path.join(self.state, "last-comment.md")) as fh:
-            return fh.read()
-
-    def test_hands_the_body_to_revdiff_on_stdin(self):
-        self.export()
-        self.run_cli("review", "1")
-        args = self.recorded("revdiff.jsonl")[0]
-        self.assertIn("--stdin", args)
-        self.assertIn("--no-tree", args)
-        self.assertIn("--wrap", args)
-        self.assertEqual(args[args.index("--stdin-name") + 1], "issue-1.md")
-        with open(os.path.join(self.state, "reviewed-body.md")) as fh:
-            self.assertEqual(fh.read(), approved_feature()["body"])
-
-    def test_posts_one_aggregated_comment_with_quotes(self):
-        self.export()
-        out = self.run_cli("review", "1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        body = self.posted()
-        self.assertIn("## Review — #1", body)
-        self.assertIn("> Use GitHub issues.", body)
-        self.assertIn("> ## Plan", body)
-        self.assertIn("design sha256:%s" % DESIGN_SHA[:12], body)
-        self.assertEqual(len(self.calls_for("issue", "comment")), 1)
-        self.assertIn("tell the agent", out.stdout)
-
-    def test_dry_run_prints_without_posting(self):
-        self.export()
-        out = self.run_cli("review", "1", "--dry-run")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("> Use GitHub issues.", out.stdout)
-        self.assertEqual(self.calls_for("issue", "comment"), [])
-
-    def test_no_comments_does_not_post(self):
-        out = self.run_cli("review", "1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("no review notes", out.stdout)
-        self.assertEqual(self.calls_for("issue", "comment"), [])
-
-    def test_accepts_exit_code_10_for_annotations(self):
-        self.export()
-        self.serve("revdiff-exit.txt", "10")
-        out = self.run_cli("review", "1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("> Use GitHub issues.", self.posted())
-
-    def test_rejects_anchors_when_the_body_parsed_as_a_diff(self):
-        self.export("## foo.go:1 (-)\nwhy?\n")
-        out = self.run_cli("review", "1")
-        self.assertNotEqual(out.returncode, 0)
-        self.assertIn("parsed as a diff", out.stderr)
-        self.assertEqual(self.calls_for("issue", "comment"), [])
-
-    def test_ignores_revdiff_output_env(self):
-        self.export()
-        with mock.patch.dict(os.environ, {"REVDIFF_OUTPUT": "/tmp/revdiff-should-not-write"}):
-            out = self.run_cli("review", "1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        with open(os.path.join(self.state, "revdiff-env.json")) as fh:
-            self.assertIsNone(json.load(fh)["REVDIFF_OUTPUT"])
-
-    def test_second_run_skips_markers_already_posted(self):
-        self.export()
-        self.run_cli("review", "1")
-        posted = self.posted()
-        self.serve_issue(approved_feature(comments=(comment("sam", posted),)))
-        self.reset_calls()
-        out = self.run_cli("review", "1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("no new review notes", out.stdout)
-        self.assertEqual(self.calls_for("issue", "comment"), [])
-
-
 class UsageTest(GhTest):
     def test_bare_sdlc_prints_usage(self):
         out = self.run_cli()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("usage: sdlc", out.stdout)
-class CommentCliTest(GhTest):
-    def setUp(self):
-        super().setUp()
-        self.serve_feature(todo_feature())
-        self.fakes()
-
-    def test_comment_opens_the_editor(self):
-        out = self.run_cli("comment", "1")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        call = self.calls_for("issue", "comment")[0]
-        self.assertIn("--editor", call)
-
-    def test_comment_requires_a_feature(self):
-        out = self.run_cli("comment")
-        self.assertNotEqual(out.returncode, 0)
-        self.assertIn("required", out.stderr)
-
-
 class CleanTest(unittest.TestCase):
     def test_clean_strips_control_characters_and_keeps_whitespace(self):
         self.assertEqual(sdlc_issues.clean("a\x1b[31mb\nc\t"), "a[31mb\nc\t")

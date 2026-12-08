@@ -7,14 +7,16 @@ their backends move, and are imported lazily on the branch that reaches them.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import os
+import subprocess
 import sys
 
 import sdlc_check
 
 DELEGATED = (
-    "new", "task", "approve", "review", "comment", "complete", "cancel",
-    "tui", "rank",
+    "new", "task", "approve", "complete", "cancel", "tui", "rank",
 )
 
 
@@ -139,7 +141,7 @@ def cmd_show(args):
 
     repo = selected_repo(args)
     if repo is None:
-        root = tree_root()
+        root = getattr(args, "root", None) or tree_root()
         _, feature = resolve_tree_feature(args.feature, root)
         nodes, _ = sdlc_check.load(root)
         approval = tree_approval_state(feature)
@@ -152,6 +154,7 @@ def cmd_show(args):
             approval.approver or "-",
         ))
         print(clean(feature.body))
+        print_reviews(feature, full=getattr(args, "reviews", False))
         print("\n--- tasks ---")
         tasks_by_id = tree_task_index(nodes)
         tasks = tree_feature_tasks(feature, nodes)
@@ -182,6 +185,122 @@ def cmd_show(args):
                 clean((comment.get("body") or "").strip()),
             )
         )
+
+
+def feature_reviews(feature):
+    """The review notes currently on disk for a tree feature, oldest first."""
+    directory = os.path.join(os.path.dirname(feature.path), "reviews")
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return []
+    return [
+        os.path.join(directory, name)
+        for name in names
+        if name.endswith(".md") and not name.startswith(".")
+    ]
+
+
+def review_summary(path):
+    """The timestamp stem and the first non-empty content line of a notes file."""
+    timestamp = os.path.splitext(os.path.basename(path))[0]
+    first = ""
+    with open(path, encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            if line.strip():
+                first = line.strip()
+                break
+    return timestamp, first
+
+
+def print_reviews(feature, full=False):
+    reviews = feature_reviews(feature)
+    print("\n--- reviews ---")
+    if not reviews:
+        print("(no reviews)")
+        return
+    for path in reviews:
+        timestamp, first = review_summary(path)
+        print("%s  [%s] %s" % (path, timestamp, first))
+    if full:
+        for path in reviews:
+            with open(path, encoding="utf-8", errors="ignore") as handle:
+                print("\n[%s]\n%s" % (path, handle.read().rstrip()))
+
+
+def git_commit(root, *args):
+    """Run git in the state checkout; a failure is a CliError carrying its stderr."""
+    proc = subprocess.run(
+        ["git", "-C", root, *args], capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        raise CliError(proc.stderr.strip() or "git %s failed" % args[0])
+    return proc.stdout.strip()
+
+
+def cmd_review(args):
+    from sdlc_issues import (
+        CliError as IssuesCliError, parse_revdiff_annotations, render_review,
+        resolve_tree_feature, tree_root,
+    )
+
+    try:
+        root = getattr(args, "root", None) or tree_root()
+        _, feature = resolve_tree_feature(args.feature, root)
+    except IssuesCliError as exc:
+        raise CliError(str(exc))
+
+    slug = feature.id.split(":", 1)[1]
+    name = "%s.md" % slug
+    body = feature.body
+    env = {key: value for key, value in os.environ.items() if key != "REVDIFF_OUTPUT"}
+    try:
+        proc = subprocess.run(
+            ["revdiff", "--stdin", "--stdin-name", name, "--no-tree", "--wrap"],
+            input=body,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+    except FileNotFoundError:
+        raise CliError("revdiff not found on PATH")
+    if proc.returncode not in (0, 10):
+        raise CliError("revdiff exited %d" % proc.returncode)
+
+    notes = parse_revdiff_annotations(proc.stdout)
+    anchored = sorted({note.file for note in notes if note.file != name})
+    if anchored:
+        raise CliError(
+            "revdiff anchored to %s, not %s: the body parsed as a diff"
+            % (", ".join(anchored), name)
+        )
+    if not notes:
+        print("no review notes (annotate in revdiff, then quit with q)")
+        return
+
+    rendered = render_review(
+        0, feature.data.get("title") or "", body, notes, label=feature.id
+    )
+    if args.dry_run:
+        print(rendered, end="")
+        return
+
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H-%M-%SZ"
+    )
+    git_commit(root, "rev-parse", "--git-dir")
+    directory = os.path.join(os.path.dirname(feature.path), "reviews")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "%s.md" % timestamp)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(rendered)
+
+    git_commit(root, "add", path)
+    git_commit(root, "commit", "-m", "docs(reviews): %s %s" % (slug, timestamp))
+    commit = git_commit(root, "rev-parse", "HEAD")
+    print("wrote %s" % path)
+    print("committed %s" % commit)
 
 
 def status_lines(feature, tasks):
@@ -445,9 +564,13 @@ def build_parser():
     )
     p.set_defaults(fn=cmd_list)
 
-    p = sub.add_parser("show", help="print a feature body and comments")
+    p = sub.add_parser("show", help="print a feature body, reviews, and tasks")
     feature_arg(p)
+    p.add_argument("--root", default=None,
+                   help="state tree (default: $AI_SDLC_STATE, else the cwd)")
     p.add_argument("--repo", help="registry repo; forces the GitHub path")
+    p.add_argument("--reviews", action="store_true",
+                   help="print the full review notes, not just their paths")
     p.set_defaults(fn=cmd_show)
 
     p = sub.add_parser("next", help="print the next ready task (state tree: first feature by id)")
@@ -455,12 +578,22 @@ def build_parser():
     p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_next)
 
+    p = sub.add_parser(
+        "review",
+        help="annotate a feature in revdiff and commit the notes under "
+             "features/<slug>/reviews/",
+    )
+    feature_arg(p)
+    p.add_argument("--root", default=None,
+                   help="state tree (default: $AI_SDLC_STATE, else the cwd)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the notes file instead of writing and committing it")
+    p.set_defaults(fn=cmd_review)
+
     for name, help_text in (
         ("new", "create a feature issue"),
         ("task", "manage task sub-issues"),
         ("approve", "record human approval of the design"),
-        ("review", "review a feature body in revdiff and post the notes"),
-        ("comment", "comment on a feature in $EDITOR"),
         ("complete", "close a feature as done"),
         ("cancel", "close a feature as canceled"),
         ("tui", "open the persistent fzf dashboard"),

@@ -146,7 +146,6 @@ REVDIFF_NOTE_RE = re.compile(
     r"^## (?P<file>.+?):(?P<start>\d+)(?:-(?P<end>\d+))? \((?P<type>\+|-| )\)$"
 )
 REVDIFF_FILE_RE = re.compile(r"^## (?P<file>.+) \(file-level\)$")
-REVIEW_MARKER_RE = re.compile(r"<!-- sdlc-review:n\d+:[0-9a-f]{12} -->")
 
 Approval = namedtuple(
     "Approval", "state design approved comment reason criteria approved_criteria"
@@ -1326,7 +1325,7 @@ def review_marker(feature_number, note, body_lines=None):
     return "<!-- sdlc-review:n%d:%s -->" % (feature_number, digest)
 
 
-def render_review(feature_number, title, body, notes, markers=()):
+def render_review(feature_number, title, body, notes, markers=(), label=None):
     body_lines = body.split("\n")
     kept = []
     seen = set(markers)
@@ -1339,8 +1338,9 @@ def render_review(feature_number, title, body, notes, markers=()):
     if not kept:
         return ""
     digest = design_hash(body)
-    header = "## Review — #%d %s (design sha256:%s)" % (
-        feature_number,
+    subject = label or "#%d" % feature_number
+    header = "## Review — %s %s (design sha256:%s)" % (
+        subject,
         one_line(title),
         digest[:12] if digest else "none",
     )
@@ -1726,63 +1726,6 @@ def cmd_feature_transition(terminal):
         print("#%d %s" % (feature["number"], add))
 
     return run
-
-
-def cmd_review(args):
-    repo = registry_repo()
-    feature = resolve_feature(repo, args.feature)
-    body = feature.get("body") or ""
-    name = "issue-%d.md" % feature["number"]
-    env = {key: value for key, value in os.environ.items() if key != "REVDIFF_OUTPUT"}
-    try:
-        proc = subprocess.run(
-            ["revdiff", "--stdin", "--stdin-name", name, "--no-tree", "--wrap"],
-            input=body,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        )
-    except FileNotFoundError:
-        raise CliError("revdiff not found on PATH")
-    if proc.returncode not in (0, 10):
-        raise CliError("revdiff exited %d" % proc.returncode)
-
-    notes = parse_revdiff_annotations(proc.stdout)
-    anchored = sorted({note.file for note in notes if note.file != name})
-    if anchored:
-        raise CliError(
-            "revdiff anchored to %s, not %s: the body parsed as a diff"
-            % (", ".join(anchored), name)
-        )
-    if not notes:
-        print("no review notes (annotate in revdiff, then quit with q)")
-        return
-    existing = "\n".join(
-        clean(comment.get("body") or "") for comment in feature.get("comments") or []
-    )
-    comment = render_review(
-        feature["number"],
-        feature.get("title") or "",
-        body,
-        notes,
-        set(REVIEW_MARKER_RE.findall(existing)),
-    )
-    if not comment:
-        print("no new review notes")
-        return
-    if args.dry_run:
-        print(comment, end="")
-        return
-    url = GH.comment(repo, feature["number"], body=comment, body_file=True)
-    print("posted review notes to #%d %s" % (feature["number"], url.strip()))
-    print("tell the agent: read #%d" % feature["number"])
-
-
-def cmd_comment(args):
-    repo = registry_repo()
-    feature = resolve_feature(repo, args.feature)
-    GH.comment(repo, feature["number"], editor=True)
 
 
 # --- tree checking ------------------------------------------------------------
@@ -2380,15 +2323,6 @@ def build_parser():
     p.add_argument("--state", metavar="PATH",
                    help="state checkout (default: resolve from the working directory)")
     p.set_defaults(fn=cmd_tui)
-
-    p = sub.add_parser("review", help="review a feature body in revdiff and post the notes")
-    feature_arg(p)
-    p.add_argument("--dry-run", action="store_true", help="print the comment instead of posting")
-    p.set_defaults(fn=cmd_review)
-
-    p = sub.add_parser("comment", help="comment on a feature in $EDITOR")
-    feature_arg(p)
-    p.set_defaults(fn=cmd_comment)
 
     p = sub.add_parser("check", help="report findings in the state tree")
     registry_dir_arg(p)
