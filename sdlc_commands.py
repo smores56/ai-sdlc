@@ -16,7 +16,7 @@ import sys
 import sdlc_check
 
 DELEGATED = (
-    "new", "task", "approve", "complete", "cancel", "tui", "rank",
+    "new", "task", "approve", "complete", "cancel", "tui",
 )
 
 
@@ -397,6 +397,42 @@ def cmd_status(args):
     print("\n".join(status_lines(feature, tasks)))
 
 
+UNFINISHED_FEATURE_STATUSES = ("proposed", "active", "review")
+
+
+def _approval_time(record):
+    try:
+        return datetime.datetime.fromisoformat(record).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def pick_next(nodes):
+    """The approved, unfinished feature to work on: priority desc, then approval.at asc.
+
+    Ordering is a property of the tree, not of the alphabet: an approved feature
+    with no priority outranks nothing, and among equals the older approval wins.
+    """
+    from sdlc_issues import tree_approval_at, tree_approval_state
+
+    chosen = []
+    for node in nodes.values():
+        if node.kind != "feature":
+            continue
+        if node.data.get("status") not in UNFINISHED_FEATURE_STATUSES:
+            continue
+        if tree_approval_state(node).state != "approved":
+            continue
+        priority = node.data.get("priority", 0)
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            priority = 0
+        chosen.append((-priority, _approval_time(tree_approval_at(node)), node.id, node))
+    if not chosen:
+        return None
+    chosen.sort(key=lambda item: item[:3])
+    return chosen[0][3]
+
+
 def cmd_next(args):
     from sdlc_issues import (
         GH, TUI_STATE_TERMINAL, acceptance_problems, approval_state,
@@ -414,15 +450,10 @@ def cmd_next(args):
         if args.feature is not None:
             _, feature = resolve_tree_feature(args.feature, root)
         else:
-            features = sorted(
-                (node for node in nodes.values()
-                 if node.kind == "feature"
-                 and node.data.get("status") in ("proposed", "active")),
-                key=lambda node: node.id,
-            )
-            if not features:
-                raise CliError("no features in the state tree at %s" % root)
-            feature = features[0]
+            feature = pick_next(nodes)
+            if feature is None:
+                raise CliError("no approved, unfinished feature in the state tree at %s"
+                               % root)
         approval = tree_approval_state(feature)
         if approval.state != "approved":
             raise CliError(
@@ -608,7 +639,6 @@ def build_parser():
         ("complete", "close a feature as done"),
         ("cancel", "close a feature as canceled"),
         ("tui", "open the persistent fzf dashboard"),
-        ("rank", "rank active features by metadata"),
     ):
         sub.add_parser(name, help=help_text)
 

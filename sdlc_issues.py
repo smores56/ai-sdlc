@@ -1393,61 +1393,6 @@ def confirm(prompt):
     return sys.stdin.readline().strip().lower() in ("y", "yes")
 
 
-def cmd_rank(args):
-    repo = registry_repo()
-    issues = GH.list_issues(repo, state="all", limit=500)
-    features = [
-        feature
-        for feature in issues
-        if "type:feature" in labels_of(feature)
-        and feature.get("state") == "OPEN"
-        and lifecycle_of(feature) not in TERMINAL
-    ]
-    if args.theme:
-        features = [
-            feature for feature in features if ranking_of(feature).theme == args.theme
-        ]
-    rows = rank_features(features, open_number_set(issues))
-    if args.json:
-        print(
-            json.dumps(
-                [
-                    {
-                        "number": row.feature["number"],
-                        "title": one_line(row.feature.get("title") or ""),
-                        "theme": row.ranking.theme,
-                        "timing": row.ranking.timing,
-                        "impact": row.ranking.impact,
-                        "risk": row.ranking.risk,
-                        "effort": row.ranking.effort,
-                        "unblocks": list(row.ranking.unblocks),
-                        "after": list(row.ranking.after),
-                        "hold": row.ranking.hold,
-                        "score": row.score,
-                        "reason": row.reason,
-                        "source": row.ranking.source,
-                    }
-                    for row in rows
-                ],
-                indent=2,
-            )
-        )
-        return
-    for row in rows:
-        print(
-            "#%d score=%.2f theme=%s timing=%s effort=%s reason=%s  %s"
-            % (
-                row.feature["number"],
-                row.score,
-                row.ranking.theme,
-                row.ranking.timing,
-                row.ranking.effort,
-                row.reason,
-                one_line(row.feature.get("title") or ""),
-            )
-        )
-
-
 def _command(name, args):
     import sdlc_commands
 
@@ -2293,10 +2238,8 @@ def build_parser():
     p.add_argument("--repo", help="registry repo; forces the GitHub path")
     p.set_defaults(fn=cmd_next)
 
-    p = sub.add_parser("rank", help="rank active features by metadata")
     p.add_argument("--json", action="store_true", help="emit JSON rows")
     p.add_argument("--theme", choices=RANKING_THEMES, help="only this theme")
-    p.set_defaults(fn=cmd_rank)
 
     p = sub.add_parser("approve", help="record human approval of the design")
     feature_arg(p, required=False)
